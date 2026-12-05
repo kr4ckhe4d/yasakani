@@ -3494,7 +3494,12 @@ void launch_q4_copy_commit_logits(const float* logits_8, float* logits_1, int V,
 //   DPP add, then even lanes scale block l/2 and odd lanes block 16+l/2, so every block is scaled exactly once.
 //   MODE 0: Y[t][row] (= or +=);  MODE 1: split-K partials y_part2[0][t][row] = sum, y_part2[1][t][row] = 0;
 //   MODE 2: LM head: optional logits_8[t][row] + per-CTA argmax (cta_val/cta_idx [t][gridDim.x], ties -> lower index).
-template <int MODE>
+typedef int yskn_v4i __attribute__((ext_vector_type(4)));
+__device__ __forceinline__ int4 hip_q8mt_ld(const int4* p, bool nt) {  // non-temporal: 1.7x on 25 MB matrices (bench_q8_mt)
+  if (nt) { const yskn_v4i v = __builtin_nontemporal_load(reinterpret_cast<const yskn_v4i*>(p)); return make_int4(v.x, v.y, v.z, v.w); }
+  return *p;
+}
+template <int MODE, bool NT = false>
 __global__ void __launch_bounds__(256) k_hip_q8_mt_rows(
     const int4* __restrict__ W, const __half* __restrict__ Ws, const int4* qx, const float* xsc,
     float* __restrict__ Y, int N, int K, int T, bool add,
@@ -3517,8 +3522,8 @@ __global__ void __launch_bounds__(256) k_hip_q8_mt_rows(
     #pragma unroll
     for (int n = 0; n < 8; ++n) acc[n] = 0.0f;
     for (int c = 0; c < blks; c += 32) {
-      const int4 wa = q4_ldl2pf_i4(wr + 2 * c + lane);
-      const int4 wb = q4_ldl2pf_i4(wr + 2 * c + 32 + lane);
+      const int4 wa = hip_q8mt_ld(wr + 2 * c + lane, NT);
+      const int4 wb = hip_q8mt_ld(wr + 2 * c + 32 + lane, NT);
       const float ws = __half2float(sr[c + bl]);
       #pragma unroll
       for (int n = 0; n < 8; ++n) {
@@ -3583,13 +3588,23 @@ static int yskn_q4_hip_cu_count() {  // HIP multiProcessorCount (WGPs on RDNA4: 
   }
   return n;
 }
+static bool hip_q8_mt_nt_enabled() {  // YSKN_HIP_Q8MT_NT=0: plain weight loads (A/B testing)
+  static int v = -1;
+  if (v < 0) { const char* e = std::getenv("YSKN_HIP_Q8MT_NT"); v = (e && e[0] == '0') ? 0 : 1; }
+  return v == 1;
+}
 template <int MODE>
 static void hip_q8_mt_rows_launch(const Q4Weight& w, const int32_t* qx, const float* xsc, float* y, int T, bool add,
                                   int grid, int block, cudaStream_t s, float* cta_val = nullptr, int32_t* cta_idx = nullptr) {
   const size_t smem = size_t(T) * (w.cols >> 4) * 16 + size_t(T) * (w.cols >> 5) * 4;
-  k_hip_q8_mt_rows<MODE><<<grid, block, smem, s>>>(
-      static_cast<const int4*>(w.data), static_cast<const __half*>(w.scale), reinterpret_cast<const int4*>(qx), xsc,
-      y, w.rows, w.cols, T, add, cta_val, cta_idx);
+  if (hip_q8_mt_nt_enabled())
+    k_hip_q8_mt_rows<MODE, true><<<grid, block, smem, s>>>(
+        static_cast<const int4*>(w.data), static_cast<const __half*>(w.scale), reinterpret_cast<const int4*>(qx), xsc,
+        y, w.rows, w.cols, T, add, cta_val, cta_idx);
+  else
+    k_hip_q8_mt_rows<MODE><<<grid, block, smem, s>>>(
+        static_cast<const int4*>(w.data), static_cast<const __half*>(w.scale), reinterpret_cast<const int4*>(qx), xsc,
+        y, w.rows, w.cols, T, add, cta_val, cta_idx);
 }
 static bool hip_q8_mt_enabled() {  // YSKN_HIP_Q8MT=0 falls back to the mma-emulation kernels (A/B testing)
   static int v = -1;
@@ -3599,6 +3614,73 @@ static bool hip_q8_mt_enabled() {  // YSKN_HIP_Q8MT=0 falls back to the mma-emul
 static inline int hip_q8_mt_grid(int rows, int block) {
   const int wpb = block / 32;
   return std::max(1, std::min((rows + wpb - 1) / wpb, 4 * yskn_q4_hip_cu_count()));
+}
+
+// ---- RDNA4 M=2..8 BF16 GEMV (dtype 1: qsa.idx_qk [640 x 2048], L1 ple key/val proj): one wave per row ----
+//   Replaces k_linear_tc_gemm<2> at T=2..8, which runs rows/64 CTAs (10 for idx_qk) on the mma stand-in: 1.6 ms of a
+//   ~19 ms verify pass for 68 MB of weights (ktrace-m8-draft.txt). Activations are rounded to bf16 into LDS as that
+//   kernel does; bf16 x bf16 products are exact in fp32, so only the order of the fp32 sums differs.
+//   Lane l reads 16 B (8 bf16) of each 512 B step of the row; T <= 8 tokens, T * K * 2 bytes of LDS (32 KB at K=2048).
+__global__ void __launch_bounds__(256) k_hip_bf16_mt_rows(const uint4* __restrict__ W, const float* __restrict__ X,
+                                                          float* __restrict__ Y, int N, int K, int T, bool add) {
+  extern __shared__ uint4 s_xb[];  // [T][K/8] bf16 x 8
+  const int k8 = K >> 3;
+  for (int i = threadIdx.x; i < T * k8; i += blockDim.x) {
+    const float4* xp = reinterpret_cast<const float4*>(X) + 2 * size_t(i);
+    const float4 a = xp[0], b = xp[1];
+    s_xb[i] = make_uint4(q4_pack_bf16x2(a.x, a.y), q4_pack_bf16x2(a.z, a.w), q4_pack_bf16x2(b.x, b.y), q4_pack_bf16x2(b.z, b.w));
+  }
+  __syncthreads();
+  const int lane = threadIdx.x & 31, wv = threadIdx.x >> 5, nwv = blockDim.x >> 5;
+  for (int row = blockIdx.x * nwv + wv; row < N; row += gridDim.x * nwv) {
+    const uint4* wr = W + size_t(row) * k8;
+    float acc[8];
+    #pragma unroll
+    for (int n = 0; n < 8; ++n) acc[n] = 0.0f;
+    for (int j = lane; j < k8; j += 32) {
+      const int4 wi = hip_q8mt_ld(reinterpret_cast<const int4*>(wr + j), true);
+      const uint4 w = make_uint4(uint32_t(wi.x), uint32_t(wi.y), uint32_t(wi.z), uint32_t(wi.w));
+      const float w0 = __uint_as_float(w.x << 16), w1 = __uint_as_float(w.x & 0xFFFF0000u);
+      const float w2 = __uint_as_float(w.y << 16), w3 = __uint_as_float(w.y & 0xFFFF0000u);
+      const float w4 = __uint_as_float(w.z << 16), w5 = __uint_as_float(w.z & 0xFFFF0000u);
+      const float w6 = __uint_as_float(w.w << 16), w7 = __uint_as_float(w.w & 0xFFFF0000u);
+      #pragma unroll
+      for (int n = 0; n < 8; ++n) {
+        if (n < T) {
+          const uint4 x = s_xb[n * k8 + j];
+          float a = acc[n];
+          a = fmaf(w0, __uint_as_float(x.x << 16), a); a = fmaf(w1, __uint_as_float(x.x & 0xFFFF0000u), a);
+          a = fmaf(w2, __uint_as_float(x.y << 16), a); a = fmaf(w3, __uint_as_float(x.y & 0xFFFF0000u), a);
+          a = fmaf(w4, __uint_as_float(x.z << 16), a); a = fmaf(w5, __uint_as_float(x.z & 0xFFFF0000u), a);
+          a = fmaf(w6, __uint_as_float(x.w << 16), a); a = fmaf(w7, __uint_as_float(x.w & 0xFFFF0000u), a);
+          acc[n] = a;
+        }
+      }
+    }
+    #pragma unroll
+    for (int n = 0; n < 8; ++n) {
+      if (n < T) {
+        float v = acc[n];
+        #pragma unroll
+        for (int m = 16; m >= 1; m >>= 1) v += __shfl_xor(v, m, 32);
+        if (lane == n) {
+          const size_t i = size_t(n) * N + row;
+          Y[i] = add ? (Y[i] + v) : v;
+        }
+      }
+    }
+  }
+}
+static bool hip_bf16_mt_try(const Q4Weight& w, const float* x, float* y, int T, bool add, cudaStream_t s) {
+  // YSKN_HIP_BF16MT=0 falls back to k_linear_tc_gemm<2> (A/B testing)
+  static int en = -1;
+  if (en < 0) { const char* e = std::getenv("YSKN_HIP_BF16MT"); en = (e && e[0] == '0') ? 0 : 1; }
+  if (!en || T < 2 || T > 8 || w.dtype != 1 || (w.cols & 255) != 0 || size_t(T) * w.cols * 2 > 48 * 1024) return false;
+  const int block = 256;
+  const size_t smem = size_t(T) * w.cols * 2;
+  k_hip_bf16_mt_rows<<<hip_q8_mt_grid(w.rows, block), block, smem, s>>>(
+      static_cast<const uint4*>(w.data), x, y, w.rows, w.cols, T, add);
+  return true;
 }
 #endif
 
@@ -3649,6 +3731,9 @@ void launch_q4_linear_tc_m8(const Q4Weight& w, const float* x, const __half* x_h
   if (T >= 2 && T <= 8 && (w.dtype == 1 || w.dtype == 6) && (w.cols & 31) == 0) {
     const dim3 tc_grid((w.rows + 63) / 64, 1);
     if (w.dtype == 1) {
+#if defined(YSKN_HIP)
+      if (hip_bf16_mt_try(w, x, y, T, add, s)) return;
+#endif
       k_linear_tc_gemm<2><<<tc_grid, 128, 0, s>>>(w.data, nullptr, nullptr, x, y, w.rows, w.cols, T, add);
     } else {
       k_linear_tc_gemm<3><<<tc_grid, 128, 0, s>>>(w.data, w.scale, nullptr, x, y, w.rows, w.cols, T, add);
@@ -3823,6 +3908,9 @@ void launch_q4_linear(const Q4Weight& w, const float* x, const __half* x_h_opt, 
       k_linear_tc_gemm<1><<<tc_grid, 128, 0, s>>>(w.data, w.scale, nullptr, x, y, w.rows, w.cols, T, add);
       return;
     } else if (w.dtype == 1) {
+#if defined(YSKN_HIP)
+      if (hip_bf16_mt_try(w, x, y, T, add, s)) return;
+#endif
       if (w.rows <= 256 && (w.cols & 127) == 0) {
         if (w.rows <= 128) {
           k_linear_bf16_tc_prefill_sk<1, 16><<<dim3((w.rows + 15) / 16, (T + 15) / 16), 128, 0, s>>>(

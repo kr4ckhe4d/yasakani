@@ -5884,6 +5884,185 @@ cudaError_t q4_hc_pre_nvfp4(
   }
 }
 
+#if defined(YSKN_HIP)
+// ---- RDNA4 HC_pre for M=2..8 verify passes (Q8_32 down [256 x 8192], up [4*2048 x 256]) ----
+//   Replaces k_dt_hc_pre_down_inj_tc_m8_pdl + k_dt_hc_pre_up_mix_tc_m8_pdl, whose mma.sync/transpose stand-ins and
+//   per-CTA atomics cost 11.6 + 12.2 us a call on the R9700, against 5.6 + 5.8 us for the M=1 kernels reading the same
+//   weights (ktrace-m8-draft.txt). Same math: int8 x int8 per 32-block, x fp32 scales, SiLU(0.25 * down) quantised to
+//   int8 per 32 for up, 0.25 * sum_s sigmoid(up_s) * Hn_s. The activations go through ws.d_hc_lo (no ring buffer).
+typedef int yskn_hc8_v4i __attribute__((ext_vector_type(4)));
+__device__ __forceinline__ int4 hc8_ldnt(const int4* p) {
+  const yskn_hc8_v4i v = __builtin_nontemporal_load(reinterpret_cast<const yskn_hc8_v4i*>(p));
+  return make_int4(v.x, v.y, v.z, v.w);
+}
+__device__ __forceinline__ int hc8_dot32(const int4 a, const int4 b, const int4 x, const int4 y) {
+  int d = __builtin_amdgcn_sudot4(true, a.x, true, x.x, 0, false);
+  d = __builtin_amdgcn_sudot4(true, a.y, true, x.y, d, false);
+  d = __builtin_amdgcn_sudot4(true, a.z, true, x.z, d, false);
+  d = __builtin_amdgcn_sudot4(true, a.w, true, x.w, d, false);
+  d = __builtin_amdgcn_sudot4(true, b.x, true, y.x, d, false);
+  d = __builtin_amdgcn_sudot4(true, b.y, true, y.y, d, false);
+  d = __builtin_amdgcn_sudot4(true, b.z, true, y.z, d, false);
+  d = __builtin_amdgcn_sudot4(true, b.w, true, y.w, d, false);
+  return d;
+}
+// Down: CTA = R rows x full K (256 threads x one 32-block each), x of all T tokens held in registers.
+template <int R>
+__global__ void __launch_bounds__(256) k_hip_hc_down_m8(
+    const int8_t* __restrict__ Wq, const __half* __restrict__ Ws, const uint16_t* __restrict__ W_inj,
+    const float* __restrict__ Hn, const int32_t* __restrict__ Hn_qx, const float* __restrict__ Hn_xsc,
+    float* __restrict__ inj_out, float* __restrict__ lo, int T) {
+  __shared__ float s_red[8][32];
+  const int tid = threadIdx.x, lane = tid & 31, wv = tid >> 5;
+  const int n_row_ctas = 256 / R;
+  if (int(blockIdx.x) >= n_row_ctas) {  // inject gate: one CTA per (stream s, token t), bf16 x fp32
+    const int id = blockIdx.x - n_row_ctas, st = id & 3, t = id >> 2;
+    const uint4* wp = reinterpret_cast<const uint4*>(W_inj + size_t(st) * 8192 + tid * 32);
+    const float4* xp = reinterpret_cast<const float4*>(Hn + size_t(t) * 8192 + tid * 32);
+    float acc = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const uint4 w = wp[j];
+      const float4 a = xp[2 * j], b = xp[2 * j + 1];
+      acc = fmaf(__uint_as_float(w.x << 16), a.x, acc); acc = fmaf(__uint_as_float(w.x & 0xFFFF0000u), a.y, acc);
+      acc = fmaf(__uint_as_float(w.y << 16), a.z, acc); acc = fmaf(__uint_as_float(w.y & 0xFFFF0000u), a.w, acc);
+      acc = fmaf(__uint_as_float(w.z << 16), b.x, acc); acc = fmaf(__uint_as_float(w.z & 0xFFFF0000u), b.y, acc);
+      acc = fmaf(__uint_as_float(w.w << 16), b.z, acc); acc = fmaf(__uint_as_float(w.w & 0xFFFF0000u), b.w, acc);
+    }
+    #pragma unroll
+    for (int m = 16; m >= 1; m >>= 1) acc += __shfl_xor(acc, m, 32);
+    if (lane == 0) s_red[wv][0] = acc;
+    __syncthreads();
+    if (tid == 0) {
+      float sum = 0.0f;
+      #pragma unroll
+      for (int w = 0; w < 8; ++w) sum += s_red[w][0];
+      inj_out[size_t(t) * 4 + st] = 2.0f / (1.0f + expf(-(sum * 0.25f)));
+    }
+    return;
+  }
+  const int b = tid;  // 32-block of K
+  const int4* xq = reinterpret_cast<const int4*>(Hn_qx);
+  int4 xa[8], xb[8];
+  float xs[8];
+  #pragma unroll
+  for (int t = 0; t < 8; ++t) {
+    if (t < T) {
+      xa[t] = xq[size_t(t) * 512 + 2 * b]; xb[t] = xq[size_t(t) * 512 + 2 * b + 1];
+      xs[t] = Hn_xsc[size_t(t) * 256 + b];
+    } else {
+      xa[t] = make_int4(0, 0, 0, 0); xb[t] = xa[t]; xs[t] = 0.0f;
+    }
+  }
+  float v[32];
+  #pragma unroll
+  for (int r = 0; r < 4; ++r) {
+    if (r < R) {
+      const int row = blockIdx.x * R + r;
+      const int4* wp = reinterpret_cast<const int4*>(Wq) + size_t(row) * 512 + 2 * b;
+      const int4 wa = hc8_ldnt(wp), wb = hc8_ldnt(wp + 1);
+      const float ws = __half2float(Ws[size_t(row) * 256 + b]);
+      #pragma unroll
+      for (int t = 0; t < 8; ++t) v[r * 8 + t] = (t < T) ? float(hc8_dot32(wa, wb, xa[t], xb[t])) * (ws * xs[t]) : 0.0f;
+    } else {
+      #pragma unroll
+      for (int t = 0; t < 8; ++t) v[r * 8 + t] = 0.0f;
+    }
+  }
+  // reduce-scatter the 32 (row, token) partials over the 32 lanes: lane l ends with the wave's sum for index l
+  #pragma unroll
+  for (int m = 16; m >= 1; m >>= 1) {
+    const bool hi = (lane & m) != 0;
+    #pragma unroll
+    for (int i = 0; i < m; ++i) {
+      const float send = hi ? v[i] : v[i + m];
+      const float keep = hi ? v[i + m] : v[i];
+      v[i] = keep + __shfl_xor(send, m, 32);
+    }
+  }
+  s_red[wv][lane] = v[0];
+  __syncthreads();
+  if (tid < 32) {
+    const int r = tid >> 3, t = tid & 7;
+    if (r < R && t < T) {
+      float sum = 0.0f;
+      #pragma unroll
+      for (int w = 0; w < 8; ++w) sum += s_red[w][tid];
+      const float x = sum * 0.25f;
+      lo[size_t(t) * 256 + blockIdx.x * R + r] = x / (1.0f + expf(-x));
+    }
+  }
+}
+// Up + mix: one wave per output column c (2 per wave), lane = stream * 8 + 32-block.
+__global__ void __launch_bounds__(256) k_hip_hc_up_m8(
+    const int8_t* __restrict__ Wq, const __half* __restrict__ Ws, const float* __restrict__ Hn,
+    const float* __restrict__ lo, float* __restrict__ x_out, __half* __restrict__ x_h_out, int T) {
+  __shared__ __align__(16) int32_t s_qx[8][64];
+  __shared__ float s_xs[8][8];
+  const int tid = threadIdx.x, lane = tid & 31, wv = tid >> 5;
+  for (int i = tid; i < T * 64; i += 256) {  // quantise lo (T x 256) to int8 per 32, as the CUDA kernels do
+    const int t = i >> 6, c4 = i & 63;
+    const float4 lv = reinterpret_cast<const float4*>(lo + size_t(t) * 256)[c4];
+    float am = fmaxf(fmaxf(fabsf(lv.x), fabsf(lv.y)), fmaxf(fabsf(lv.z), fabsf(lv.w)));
+    am = fmaxf(am, __shfl_xor(am, 4, 32));
+    am = fmaxf(am, __shfl_xor(am, 2, 32));
+    am = fmaxf(am, __shfl_xor(am, 1, 32));
+    const float sc = am * (1.0f / 127.0f);
+    const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+    const uint32_t q0 = uint32_t(max(-127, min(127, __float2int_rn(lv.x * inv)))) & 0xFFu;
+    const uint32_t q1 = uint32_t(max(-127, min(127, __float2int_rn(lv.y * inv)))) & 0xFFu;
+    const uint32_t q2 = uint32_t(max(-127, min(127, __float2int_rn(lv.z * inv)))) & 0xFFu;
+    const uint32_t q3 = uint32_t(max(-127, min(127, __float2int_rn(lv.w * inv)))) & 0xFFu;
+    s_qx[t][c4] = int32_t(q0 | (q1 << 8) | (q2 << 16) | (q3 << 24));
+    if ((c4 & 7) == 0) s_xs[t][c4 >> 3] = sc;
+  }
+  __syncthreads();
+  const int st = lane >> 3, blk = lane & 7;
+  #pragma unroll
+  for (int cc = 0; cc < 2; ++cc) {
+    const int c = blockIdx.x * 16 + wv * 2 + cc;
+    const int row = st * 2048 + c;
+    const int4* wp = reinterpret_cast<const int4*>(Wq) + size_t(row) * 16 + 2 * blk;
+    const int4 wa = hc8_ldnt(wp), wb = hc8_ldnt(wp + 1);
+    const float ws = __half2float(Ws[size_t(row) * 8 + blk]);
+    float v[8];
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) {
+      if (t < T) {
+        const int4* xr = reinterpret_cast<const int4*>(s_qx[t]);
+        v[t] = float(hc8_dot32(wa, wb, xr[2 * blk], xr[2 * blk + 1])) * (ws * s_xs[t][blk]);
+      } else {
+        v[t] = 0.0f;
+      }
+    }
+    #pragma unroll
+    for (int m = 4; m >= 1; m >>= 1) {  // reduce-scatter over the 8 blocks: lane blk ends with token blk
+      const bool hi = (lane & m) != 0;
+      #pragma unroll
+      for (int i = 0; i < m; ++i) {
+        const float send = hi ? v[i] : v[i + m];
+        const float keep = hi ? v[i + m] : v[i];
+        v[i] = keep + __shfl_xor(send, m, 32);
+      }
+    }
+    const int t = blk;
+    float term = (t < T) ? (1.0f / (1.0f + expf(-v[0]))) * Hn[size_t(t) * 8192 + st * 2048 + c] : 0.0f;
+    term += __shfl_xor(term, 8, 32);
+    term += __shfl_xor(term, 16, 32);
+    if (st == 0 && t < T) {
+      const float xv = 0.25f * term;
+      x_out[size_t(t) * 2048 + c] = xv;
+      if (x_h_out) x_h_out[size_t(t) * 2048 + c] = __float2half_rn(xv);
+    }
+  }
+}
+static bool hip_hc_m8_enabled() {  // YSKN_HIP_HC8=0 falls back to the mma-emulation kernels (A/B testing)
+  static int en = -1;
+  if (en < 0) { const char* e = std::getenv("YSKN_HIP_HC8"); en = (e && e[0] == '0') ? 0 : 1; }
+  return en != 0;
+}
+#endif
+
 cudaError_t q4_hc_pre_q8(
     Q4DenseTurboWorkspace& ws,
     const Q4Q8WeightView& w_down, const uint16_t* w_inj_bf16,
@@ -5922,6 +6101,15 @@ cudaError_t q4_hc_pre_q8(
         : dt_launch(k_dt_hc_up_mix_2k<1, 1, false>, dim3(512), dim3(128), 0, false, stream,
                     w_up.wq, w_up.ws, nullptr, ws.d_hc_lo, nullptr, nullptr, nullptr, Hn, x_out, x_h_out, 1);
   }
+#if defined(YSKN_HIP)
+  if (hip_hc_m8_enabled() && w_down.N == 256 && w_down.K == 8192 && w_up.N == 8192 && w_up.K == 256) {
+    const int n_inj = (w_inj_bf16 && inj_out) ? 4 * T : 0;
+    k_hip_hc_down_m8<4><<<256 / 4 + n_inj, 256, 0, stream>>>(w_down.wq, w_down.ws, w_inj_bf16, Hn, Hn_qx, Hn_xsc,
+                                                               inj_out, ws.d_hc_lo, T);
+    k_hip_hc_up_m8<<<2048 / 16, 256, 0, stream>>>(w_up.wq, w_up.ws, Hn, ws.d_hc_lo, x_out, x_h_out, T);
+    return cudaGetLastError();
+  }
+#endif
   // M=2..8 Q8_32 HC: 1-Kernel 144/128-CTA Bank-Conflict-Free High-Occ Fused INT8 TC on >=150 SMs (RTX 5090),
   //                  100% pre-PDL W_down + 100% in-barrier W_up prefetch + 4-SHFL transpose + 32-subwarp float4 SiLU!
   //                  Non-Barrier 2-Kernel PDL TC fallback on smaller GPUs (RTX 3090/4090/5070 Ti)!
