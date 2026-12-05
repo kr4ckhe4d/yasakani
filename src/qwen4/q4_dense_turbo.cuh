@@ -126,6 +126,12 @@ cudaError_t q4_dense_gemv_nvfp4(
     const Q4Nvfp4WeightView& w, const __half* x_h, float* y_out,
     int T, bool use_pdl, cudaStream_t stream);
 
+#if defined(YSKN_HIP)
+// HIP M=1: quantize x (Q8_32, bit-identical to q4_dense_quant_q8) inside the GEMV; false = shape not covered.
+// With w_ab_bf16: also Y_ab[n_ab] = W_ab(bf16, K=2048) * x in the same launch (gdn.ab); false = not covered.
+bool q4_dense_gemv_q8_m1_f32in(const Q4Q8WeightView& w, const float* x_f32, float* y_out, cudaStream_t stream,
+                               const uint16_t* w_ab_bf16 = nullptr, float* y_ab = nullptr, int n_ab = 0);
+#endif
 cudaError_t q4_dense_gemv_q8(
     const Q4Q8WeightView& w, const int32_t* qx, const float* xsc, float* y_out,
     int T, bool use_pdl, cudaStream_t stream);

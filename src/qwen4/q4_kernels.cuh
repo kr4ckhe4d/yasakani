@@ -113,6 +113,12 @@ void launch_q4_hc_down_inj_act(const Q4Weight& down_w, const Q4Weight* inj_bf16_
                                float* lo_out, __half* lo_h_out, float* inj_out_opt,
                                int T, cudaStream_t s);
 // Fused HC up [8192, 256] + sigmoid(gate) * Hn + 4-stream mean -> x_out (FP32) + x_h_out (__half)
+#if defined(YSKN_HIP)
+bool launch_q4_hc_pre_q8_fused_m1(const Q4Weight& down_w, const Q4Weight* inj_bf16_opt, const Q4Weight& up_w,
+                                  const float* Hn, const int32_t* Hn_qx, const float* Hn_xsc,
+                                  float* lo_out, __half* lo_h_out, float* inj_out_opt,
+                                  float* x_out, __half* x_h_out, cudaStream_t s);
+#endif
 void launch_q4_hc_up_mix_mean(const Q4Weight& up_w, const float* Hn,
                               const float* lo256, const __half* lo256_h,
                               float* x_out, __half* x_h_out, int T, cudaStream_t s);

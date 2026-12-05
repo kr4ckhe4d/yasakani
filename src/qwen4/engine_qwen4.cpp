@@ -1081,6 +1081,9 @@ void EngineQwen4::run_linear(const Q4Weight& w, const float* x, const __half* x_
     return;
   }
   if (T <= 8 && w.dtype == DT_Q8_32) {
+#if defined(YSKN_HIP)
+    if (T == 1 && q4_dense_gemv_q8_m1_f32in(as_q8_view(w), x, y, st_)) return;
+#endif
     ck(q4_dense_quant_q8(x, dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, T, w.cols, use_pdl, st_), "quant_q8");
     ck(q4_dense_gemv_q8(as_q8_view(w), dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, y, T, use_pdl, st_), "gemv_q8");
     return;
@@ -1110,6 +1113,12 @@ void EngineQwen4::run_hc_pre(const Q4Weight& down, const Q4Weight* inj_opt, cons
                          Hn, Hn_h, x_out, x_h_out, inj_out, 1, /*single_kernel_m1=*/false, use_pdl, st_), "hc_pre_mxfp8_m1");
       return;
     }
+#if defined(YSKN_HIP)
+    if (launch_q4_hc_pre_q8_fused_m1(down, inj_opt, up, Hn, Hn_qx, Hn_xsc, d_hc_lo_,
+                                     hc_is_nvfp4_ ? d_hc_lo_h_ : nullptr, inj_out, x_out, x_h_out, st_)) {
+      return;
+    }
+#endif
     launch_q4_hc_down_inj_act(down, inj_opt, Hn, Hn_h, Hn_qx, Hn_xsc,
                               d_hc_lo_, hc_is_nvfp4_ ? d_hc_lo_h_ : nullptr, inj_out, 1, st_);
     launch_q4_hc_up_mix_mean(up, Hn, d_hc_lo_, hc_is_nvfp4_ ? d_hc_lo_h_ : nullptr, x_out, x_h_out, 1, st_);
@@ -1190,10 +1199,16 @@ void EngineQwen4::run_out_hc_combine(const Q4Weight& w_out, const float* act_f32
   }
   if (T == 1 && w_out.dtype == DT_Q8_32 && w_out.rows == H_) {
     // 512-CTA Non-Barrier Q8 GEMV + 512-thr float4 Fused-Q8 PDL HC_combine_norm (-40 spin-barriers & -40 quant_q8 launches!)
-    if (!act_prepped) {
-      ck(q4_dense_quant_q8(act_f32, dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, 1, w_out.cols, use_pdl, st_), "out_quant_q8_m1");
+    bool out_done = false;
+#if defined(YSKN_HIP)
+    if (!act_prepped) out_done = q4_dense_gemv_q8_m1_f32in(as_q8_view(w_out), act_f32, d_y_, st_);
+#endif
+    if (!out_done) {
+      if (!act_prepped) {
+        ck(q4_dense_quant_q8(act_f32, dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, 1, w_out.cols, use_pdl, st_), "out_quant_q8_m1");
+      }
+      ck(q4_dense_gemv_q8(as_q8_view(w_out), dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, d_y_, 1, use_pdl, st_), "out_gemv_q8_m1");
     }
-    ck(q4_dense_gemv_q8(as_q8_view(w_out), dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, d_y_, 1, use_pdl, st_), "out_gemv_q8_m1");
     launch_q4_hc_combine_norm(hc_desc.H, d_y_, hc_desc.inj4, hc_desc.next_w1p,
                               hc_desc.Hn_next, hc_desc.Hn_h_next, hc_desc.Hn_qx_next, hc_desc.Hn_xsc_next,
                               1, H_, hc_, eps_, st_);
@@ -1330,8 +1345,17 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
         launch_q4_lnord_rot_out_gdn_ab(d_qkvz_, lw.gdn_qkvz.sg_out,
                                        static_cast<const uint16_t*>(lw.gdn_ab.data), d_x_, d_ab_, T, st_);
       } else {
-        run_linear(lw.gdn_qkvz, d_x_, d_x_h_, d_qkvz_, T, use_pdl_lin);
-        launch_q4_linear(lw.gdn_ab, d_x_, d_x_h_, d_ab_, T, st_);
+#if defined(YSKN_HIP)
+        if (T == 1 && lw.gdn_qkvz.dtype == DT_Q8_32 && lw.gdn_ab.dtype == DT_BF16 && lw.gdn_ab.cols == 2048 &&
+            lw.gdn_ab.rows <= 512 &&
+            q4_dense_gemv_q8_m1_f32in(as_q8_view(lw.gdn_qkvz), d_x_, d_qkvz_, st_,
+                                      static_cast<const uint16_t*>(lw.gdn_ab.data), d_ab_, lw.gdn_ab.rows)) {
+        } else
+#endif
+        {
+          run_linear(lw.gdn_qkvz, d_x_, d_x_h_, d_qkvz_, T, use_pdl_lin);
+          launch_q4_linear(lw.gdn_ab, d_x_, d_x_h_, d_ab_, T, st_);
+        }
       }
       if (pf_prof) g_pf_prof.mark_b(st_);
       if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_GDN_WY, st_);

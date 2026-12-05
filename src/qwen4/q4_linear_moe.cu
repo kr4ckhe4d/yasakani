@@ -476,18 +476,18 @@ __global__ void __launch_bounds__(128, 6) k_linear_nvfp4_k4096_p2_pdl(
 
 // ---- Fused 257/258-CTA BF16 Router [256, 2048] + Shared Gate [2048] + Optional LNORD rot_in_a8 (0.000 ms FREE!) ----
 template <bool UsePDL>
-__global__ void __launch_bounds__(128, 6) k_moe_router_shgate_pdl(
+__device__ __forceinline__ void moe_router_shgate_body(
     const uint16_t* __restrict__ W_router, const float* x, const float* __restrict__ sh_gate_w,
     float* __restrict__ rlog, float* __restrict__ sh_g_out,
-    const int8_t* __restrict__ sg_in_opt, int8_t* __restrict__ qx_out, float* __restrict__ al_out) {
+    const int8_t* __restrict__ sg_in_opt, int8_t* __restrict__ qx_out, float* __restrict__ al_out,
+    const int bx, const int t) {
   __shared__ float s_red[4];
   const int tid = threadIdx.x;  // 0..127 (4 warps)
   const int warp = tid >> 5;
   const int lane = tid & 31;
-  const int t = blockIdx.y;
   const float4* xp = reinterpret_cast<const float4*>(x + size_t(t) * 2048);
 
-  if (blockIdx.x == 257) {
+  if (bx == 257) {
     // CTA 257 computes LNORD H512 rot_in_a8(x) in parallel with Router GEMV (0.000 ms overhead!)
     const uint32_t sg_mask = q4_load_sign16_mask(sg_in_opt + warp * 512, lane);
     if constexpr (UsePDL) q4_pdl_wait();
@@ -539,7 +539,7 @@ __global__ void __launch_bounds__(128, 6) k_moe_router_shgate_pdl(
     return;
   }
 
-  if (blockIdx.x == 256) {
+  if (bx == 256) {
     // CTA 256 computes shared expert sigmoid gate in parallel with wave 2 of router!
     const float4* w4 = reinterpret_cast<const float4*>(sh_gate_w);
     const float4 w0 = q4_ldro_f4(w4 + tid + 0);
@@ -564,7 +564,7 @@ __global__ void __launch_bounds__(128, 6) k_moe_router_shgate_pdl(
     return;
   }
 
-  const int row = blockIdx.x;
+  const int row = bx;
   const uint4* wp = reinterpret_cast<const uint4*>(W_router + size_t(row) * 2048);
   const uint4 w0 = q4_ldl2pf_u4(wp + tid);
   const uint4 w1 = q4_ldl2pf_u4(wp + tid + 128);
@@ -585,6 +585,15 @@ __global__ void __launch_bounds__(128, 6) k_moe_router_shgate_pdl(
   if (tid == 0) {
     rlog[size_t(t) * 256 + row] = s_red[0] + s_red[1] + s_red[2] + s_red[3];
   }
+}
+
+template <bool UsePDL>
+__global__ void __launch_bounds__(128, 6) k_moe_router_shgate_pdl(
+    const uint16_t* __restrict__ W_router, const float* x, const float* __restrict__ sh_gate_w,
+    float* __restrict__ rlog, float* __restrict__ sh_g_out,
+    const int8_t* __restrict__ sg_in_opt, int8_t* __restrict__ qx_out, float* __restrict__ al_out) {
+  moe_router_shgate_body<UsePDL>(W_router, x, sh_gate_w, rlog, sh_g_out, sg_in_opt, qx_out, al_out,
+                                 static_cast<int>(blockIdx.x), static_cast<int>(blockIdx.y));
 }
 
 // ---- Zero-Spill Hardware REDUX.SYNC.MAX.U32 + VOTE.BALLOT Warp Top-8 Helper (E=256, 8 elems/lane) ----
@@ -692,6 +701,59 @@ __global__ void __launch_bounds__(32, 1) k_moe_route_256_warp_pdl(
     ew8[size_t(t) * 8 + lane] = my_v / fmaxf(wsum, 1e-20f);
   }
 }
+
+#if defined(YSKN_HIP)
+// HIP T=1: router(+shgate, +rot_in) CTAs [0, gx) and the top-8 route as CTA gx, in one launch. The route CTA spins
+// until the 256 router rows are published (in-order dispatch), then resets the counter (it is the only waiter).
+__device__ unsigned g_router_route_sync = 0u;
+
+__global__ void __launch_bounds__(128, 6) k_hip_router_route_m1(
+    const uint16_t* __restrict__ W_router, const float* x, const float* __restrict__ sh_gate_w,
+    float* rlog, float* __restrict__ sh_g_out,
+    const int8_t* __restrict__ sg_in_opt, int8_t* __restrict__ qx_out, float* __restrict__ al_out,
+    uint32_t* __restrict__ eid, float* __restrict__ ew8, int gx) {
+  const int bid = static_cast<int>(blockIdx.x);
+  if (bid < gx) {
+    moe_router_shgate_body<false>(W_router, x, sh_gate_w, rlog, sh_g_out, sg_in_opt, qx_out, al_out, bid, 0);
+    if (bid < 256) {
+      __syncthreads();
+      if (threadIdx.x == 0) __hip_atomic_fetch_add(&g_router_route_sync, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    }
+    return;
+  }
+  if (threadIdx.x >= 32) return;
+  const int lane = threadIdx.x;
+  if (lane == 0) {
+    while (__hip_atomic_load(&g_router_route_sync, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < 256u) __builtin_amdgcn_s_sleep(1);
+    __hip_atomic_store(&g_router_route_sync, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+  }
+  __builtin_amdgcn_wave_barrier();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+  const float4* lp = reinterpret_cast<const float4*>(rlog);
+  const float4 v0 = lp[lane * 2 + 0];
+  const float4 v1 = lp[lane * 2 + 1];
+  float p[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+  float mx = fmaxf(fmaxf(fmaxf(p[0], p[1]), fmaxf(p[2], p[3])),
+                   fmaxf(fmaxf(p[4], p[5]), fmaxf(p[6], p[7])));
+  mx = q4_warp_max(mx);
+  float sm = 0.0f;
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    p[i] = expf(p[i] - mx);
+    sm += p[i];
+  }
+  const float inv_sm = 1.0f / q4_warp_sum(sm);
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) p[i] *= inv_sm;
+  float wsum, my_v;
+  uint32_t my_i;
+  q4_warp_top8_e256<false>(p, lane, my_v, my_i, wsum);
+  if (lane < 8) {
+    eid[lane] = my_i;
+    ew8[lane] = my_v / fmaxf(wsum, 1e-20f);
+  }
+}
+#endif
 
 // ---- Single-Read BF16 Tensor Core Router (T = 2..8, 8x Less Weight BW: 336 MB -> 42 MB/rnd!) ----
 // Uses hi+lo BF16 residual MMA on x_f32 (0 extra weight reads, ~15-bit mantissa -> 100% exact v0.6.4 parity!)
@@ -3920,6 +3982,15 @@ void launch_q4_moe_router_route(const Q4Weight& router_bf16, const float* x, con
     const bool do_rot = (sg_in_opt != nullptr && d_qx_out != nullptr && d_al_out != nullptr &&
                          sh_gate_w_opt != nullptr && d_sh_g_opt != nullptr);
     const int gx = do_rot ? 258 : (256 + ((sh_gate_w_opt && d_sh_g_opt) ? 1 : 0));
+#if defined(YSKN_HIP)
+    static const bool hip_rr = [] { const char* e = std::getenv("YSKN_HIP_ROUTER_FUSED"); return !(e && e[0] == '0'); }();
+    if (T == 1 && hip_rr) {
+      hipLaunchKernelGGL(k_hip_router_route_m1, dim3(gx + 1), dim3(128), 0, s,
+                         static_cast<const uint16_t*>(router_bf16.data), x, sh_gate_w_opt, rlog_buf, d_sh_g_opt,
+                         sg_in_opt, d_qx_out, d_al_out, d_eid, d_ew8, gx);
+      return;
+    }
+#endif
     if (T == 1 && q4_pdl_enabled(8)) {
       q4_launch_pdl<8>(dim3(gx, 1), dim3(128), 0, s, k_moe_router_shgate_pdl<true>,
                        static_cast<const uint16_t*>(router_bf16.data), x, sh_gate_w_opt, rlog_buf, d_sh_g_opt,

@@ -228,6 +228,10 @@ int main(int argc, char** argv) {
     if (bench_steps > 0) {
       eng.reset();
       std::vector<int32_t> prompt(bench_prompt, 1000);
+      if (std::getenv("YSKN_BENCH_RAND")) {
+        unsigned long long lcg = 12345;
+        for (auto& p : prompt) { lcg = lcg * 6364136223846793005ull + 1442695040888963407ull; p = 1000 + static_cast<int32_t>((lcg >> 33) % 60000); }
+      }
       prompt[0] = 248045;
       auto tp0 = std::chrono::steady_clock::now();
       int32_t tok = eng.prefill(prompt);
@@ -235,8 +239,27 @@ int main(int argc, char** argv) {
       // Warmup 8 steps (update_draft=false -> pure target decode speed!)
       for (int w = 0; w < 8; ++w) tok = eng.decode_one(tok, use_graph, /*update_draft=*/false);
       auto td0 = std::chrono::steady_clock::now();
-      for (int s = 0; s < bench_steps; ++s) tok = eng.decode_one(tok, use_graph, /*update_draft=*/false);
+      std::vector<double> step_ms(bench_steps);
+      unsigned long long tok_hash = 0; std::vector<int> tok_first;
+      for (int s = 0; s < bench_steps; ++s) {
+        auto ts = std::chrono::steady_clock::now();
+        tok = eng.decode_one(tok, use_graph, /*update_draft=*/false);
+        tok_hash = tok_hash * 1000003ull + static_cast<unsigned long long>(tok);
+        if (s < 16) tok_first.push_back(tok);
+        step_ms[s] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts).count();
+      }
       double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+      std::printf("  tokens hash %016llx first:", tok_hash);
+      for (int t : tok_first) std::printf(" %d", t);
+      std::printf("\n");
+      if (std::getenv("YSKN_PROF_IF_SLOW")) {
+        std::vector<double> sv = step_ms; std::sort(sv.begin(), sv.end());
+        std::printf("  step ms: min %.2f p10 %.2f p50 %.2f p90 %.2f max %.2f | first8:", sv[0], sv[sv.size() / 10], sv[sv.size() / 2],
+                    sv[sv.size() * 9 / 10], sv.back());
+        for (int s = 0; s < 8 && s < bench_steps; ++s) std::printf(" %.1f", step_ms[s]);
+        std::printf("\n");
+        if (dec_ms / bench_steps > 14.0) { std::printf("  SLOW -> profiling\n"); do_profile = true; }
+      }
       std::printf("\n=== Benchmark (ctx=%d, graph=%d, kv=%s) ===\n",
                   bench_prompt, use_graph ? 1 : 0, use_rotg4 ? "RotG4-256" : "BF16");
       std::printf("  Prefill %d tok: %.2f ms (%.1f tok/s)\n", bench_prompt, pf_ms, bench_prompt * 1000.0 / pf_ms);
@@ -252,6 +275,10 @@ int main(int argc, char** argv) {
     } else if (do_profile || do_profile_m8) {
       eng.reset();
       std::vector<int32_t> prompt(bench_prompt, 1000);
+      if (std::getenv("YSKN_BENCH_RAND")) {
+        unsigned long long lcg = 12345;
+        for (auto& p : prompt) { lcg = lcg * 6364136223846793005ull + 1442695040888963407ull; p = 1000 + static_cast<int32_t>((lcg >> 33) % 60000); }
+      }
       prompt[0] = 248045;
       eng.prefill(prompt);
       if (do_profile) eng.profile_decode(16);

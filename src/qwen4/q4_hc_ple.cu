@@ -1,3 +1,4 @@
+#include <cstdlib>
 // SPDX-License-Identifier: Apache-2.0
 // YASAKANI Qwen4-35B-A3B v5-PDL Multi-Stream HC (Vectorized float4 + L1::no_allocate.L2::256B + Blackwell PDL) & PLE
 #include "q4_kernels.cuh"
@@ -863,6 +864,145 @@ void launch_q4_hc_norm(const float* H, const float* w_norm_1plus,
     }
   }
 }
+
+#if defined(YSKN_HIP)
+// HIP M=1: HC down(+inj) and HC up+mix in ONE launch (no PDL on AMD). CTAs [0, 256+n_inj) run the down/inj body
+// and bump g_hc_fused_sync[0]; the up CTAs after them load their weights first, then spin until all 256 down rows
+// are published. Blocks are dispatched in index order, so the producers are resident or done before any consumer
+// spins. The last consumer resets both counters for the next launch (launches on a stream never overlap).
+__device__ unsigned g_hc_fused_sync[2] = {0u, 0u};
+
+__global__ void __launch_bounds__(128) k_hip_hc_pre_q8_fused_m1(
+    const int8_t* __restrict__ Wd, const __half* __restrict__ Wds, const uint16_t* __restrict__ W_inj,
+    const float* Hn, const int32_t* Hn_qx, const float* Hn_xsc,
+    float* lo_out, __half* __restrict__ lo_h_out, float* __restrict__ inj_out,
+    const int8_t* __restrict__ Wu, const __half* __restrict__ Wus,
+    float* __restrict__ x_out, __half* __restrict__ x_h_out, int n_prod) {
+  __shared__ float s_red[4];
+  __shared__ __align__(16) int32_t s_qx[2][64];
+  __shared__ float s_xsc[2][8];
+  const int bid = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  if (bid < n_prod) {
+    if (bid >= 256) {
+      hc_inj_cta_bf16_128<false>(W_inj, Hn, inj_out, bid - 256, 0);
+      return;
+    }
+    const int row = bid;
+    const int b0 = warp * 32 + lane, b1 = b0 + 128;
+    const int i4_0 = warp * 64 + lane, i4_1 = 256 + i4_0;
+    const int4* wp = reinterpret_cast<const int4*>(Wd + size_t(row) * 8192);
+    const __half* sp = Wds + size_t(row) * 256;
+    const int4 w0a = hc_ldl2ef_i4(wp + i4_0), w0b = hc_ldl2ef_i4(wp + i4_0 + 32);
+    const int4 w1a = hc_ldl2ef_i4(wp + i4_1), w1b = hc_ldl2ef_i4(wp + i4_1 + 32);
+    const __half s0 = __ldg(sp + b0), s1 = __ldg(sp + b1);
+    const int4* x4 = reinterpret_cast<const int4*>(Hn_qx);
+    const int4 x0a = q4_ldca_i4(x4 + i4_0), x0b = q4_ldca_i4(x4 + i4_0 + 32);
+    const int4 x1a = q4_ldca_i4(x4 + i4_1), x1b = q4_ldca_i4(x4 + i4_1 + 32);
+    const int d0 = hc_dp4a_32_coalesced_warp(w0a, w0b, x0a, x0b, lane);
+    const int d1 = hc_dp4a_32_coalesced_warp(w1a, w1b, x1a, x1b, lane);
+    float acc = float(d0) * (__half2float(s0) * q4_ldca_f32(Hn_xsc + b0)) +
+                float(d1) * (__half2float(s1) * q4_ldca_f32(Hn_xsc + b1));
+    acc = q4_warp_sum(acc);
+    if (lane == 0) s_red[warp] = acc;
+    __syncthreads();
+    if (tid == 0) {
+      const float v = (s_red[0] + s_red[1] + s_red[2] + s_red[3]) * 0.25f;
+      const float act = v / (1.0f + expf(-v));
+      lo_out[row] = act;
+      if (lo_h_out) lo_h_out[row] = __float2half_rn(act);
+      __hip_atomic_fetch_add(&g_hc_fused_sync[0], 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    }
+    return;
+  }
+  // ---- consumer: two 64-thread halves, each = one k_hc_up_mix_mean_q8 CTA ----
+  const int half = tid >> 6;
+  const int t64 = tid & 63;
+  const int vblk = (bid - n_prod) * 2 + half;      // virtual up CTA 0..511
+  const int c0 = (vblk * 2 + (warp & 1)) * 2;
+  const int c1 = c0 + 1;
+  const int stream = lane >> 3;
+  const int sub = lane & 7;
+  const int row0 = stream * 2048 + c0, row1 = stream * 2048 + c1;
+  const int4* wp0 = reinterpret_cast<const int4*>(Wu + size_t(row0) * 256);
+  const int4* wp1 = reinterpret_cast<const int4*>(Wu + size_t(row1) * 256);
+  const int4 w0A = hc_ldl2ef_i4(wp0 + sub), w0B = hc_ldl2ef_i4(wp0 + 8 + sub);
+  const int4 w1A = hc_ldl2ef_i4(wp1 + sub), w1B = hc_ldl2ef_i4(wp1 + 8 + sub);
+  const float ws0 = __half2float(__ldg(Wus + size_t(row0) * 8 + sub));
+  const float ws1 = __half2float(__ldg(Wus + size_t(row1) * 8 + sub));
+  const float hn0 = (sub == 0) ? Hn[size_t(stream) * 2048 + c0] : 0.0f;
+  const float hn1 = (sub == 0) ? Hn[size_t(stream) * 2048 + c1] : 0.0f;
+  if (tid == 0) {
+    while (__hip_atomic_load(&g_hc_fused_sync[0], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < 256u) __builtin_amdgcn_s_sleep(1);
+  }
+  __syncthreads();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+  {
+    const int b = t64 >> 3;
+    const int sl = t64 & 7;
+    const float4 lv = make_float4(__hip_atomic_load(lo_out + 4 * t64 + 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT),
+                                  __hip_atomic_load(lo_out + 4 * t64 + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT),
+                                  __hip_atomic_load(lo_out + 4 * t64 + 2, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT),
+                                  __hip_atomic_load(lo_out + 4 * t64 + 3, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT));
+    float am = fmaxf(fmaxf(fabsf(lv.x), fabsf(lv.y)), fmaxf(fabsf(lv.z), fabsf(lv.w)));
+    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 4));
+    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
+    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
+    const float sc = am * (1.0f / 127.0f);
+    const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+    const uint32_t q0 = uint32_t(max(-127, min(127, __float2int_rn(lv.x * inv)))) & 0xFFu;
+    const uint32_t q1 = uint32_t(max(-127, min(127, __float2int_rn(lv.y * inv)))) & 0xFFu;
+    const uint32_t q2 = uint32_t(max(-127, min(127, __float2int_rn(lv.z * inv)))) & 0xFFu;
+    const uint32_t q3 = uint32_t(max(-127, min(127, __float2int_rn(lv.w * inv)))) & 0xFFu;
+    s_qx[half][t64] = int32_t(q0 | (q1 << 8) | (q2 << 16) | (q3 << 24));
+    if (sl == 0) s_xsc[half][b] = sc;
+  }
+  __syncthreads();
+  const int4* xq = reinterpret_cast<const int4*>(s_qx[half]);
+  const int4 xA = xq[sub], xB = xq[8 + sub];
+  const float xs = s_xsc[half][sub];
+  float v0 = float(hc_dp4a_32_coalesced_sub8(w0A, w0B, xA, xB, lane)) * (ws0 * xs);
+  float v1 = float(hc_dp4a_32_coalesced_sub8(w1A, w1B, xA, xB, lane)) * (ws1 * xs);
+  v0 += __shfl_xor_sync(0xffffffffu, v0, 4); v1 += __shfl_xor_sync(0xffffffffu, v1, 4);
+  v0 += __shfl_xor_sync(0xffffffffu, v0, 2); v1 += __shfl_xor_sync(0xffffffffu, v1, 2);
+  v0 += __shfl_xor_sync(0xffffffffu, v0, 1); v1 += __shfl_xor_sync(0xffffffffu, v1, 1);
+  float t0 = (sub == 0) ? ((1.0f / (1.0f + expf(-v0))) * hn0) : 0.0f;
+  float t1 = (sub == 0) ? ((1.0f / (1.0f + expf(-v1))) * hn1) : 0.0f;
+  t0 += __shfl_xor_sync(0xffffffffu, t0, 16); t1 += __shfl_xor_sync(0xffffffffu, t1, 16);
+  t0 += __shfl_xor_sync(0xffffffffu, t0, 8);  t1 += __shfl_xor_sync(0xffffffffu, t1, 8);
+  if (lane == 0) {
+    const float o0 = t0 * 0.25f, o1 = t1 * 0.25f;
+    reinterpret_cast<float2*>(x_out + c0)[0] = make_float2(o0, o1);
+    if (x_h_out) reinterpret_cast<__half2*>(x_h_out + c0)[0] = __float22half2_rn(make_float2(o0, o1));
+  }
+  if (tid == 0) {
+    const unsigned n_cons = gridDim.x - n_prod;
+    const unsigned tk = __hip_atomic_fetch_add(&g_hc_fused_sync[1], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    if (tk == n_cons - 1) {
+      __hip_atomic_store(&g_hc_fused_sync[0], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+      __hip_atomic_store(&g_hc_fused_sync[1], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
+  }
+}
+
+bool launch_q4_hc_pre_q8_fused_m1(const Q4Weight& down_w, const Q4Weight* inj_bf16_opt, const Q4Weight& up_w,
+                                  const float* Hn, const int32_t* Hn_qx, const float* Hn_xsc,
+                                  float* lo_out, __half* lo_h_out, float* inj_out_opt,
+                                  float* x_out, __half* x_h_out, cudaStream_t s) {
+  static const bool on = [] { const char* e = std::getenv("YSKN_HIP_HC_FUSED"); return !(e && e[0] == '0'); }();
+  if (!on || down_w.dtype != 2 || up_w.dtype != 2 || Hn_qx == nullptr || Hn_xsc == nullptr) return false;
+  const int n_prod = 256 + (inj_bf16_opt ? 4 : 0);
+  const uint16_t* winj = inj_bf16_opt ? static_cast<const uint16_t*>(inj_bf16_opt->data) : nullptr;
+  hipLaunchKernelGGL(k_hip_hc_pre_q8_fused_m1, dim3(n_prod + 256), dim3(128), 0, s,
+                     static_cast<const int8_t*>(down_w.data), static_cast<const __half*>(down_w.scale), winj,
+                     Hn, Hn_qx, Hn_xsc, lo_out, lo_h_out, inj_out_opt,
+                     static_cast<const int8_t*>(up_w.data), static_cast<const __half*>(up_w.scale),
+                     x_out, x_h_out, n_prod);
+  return true;
+}
+#endif
 
 void launch_q4_hc_down_inj_act(const Q4Weight& down_w, const Q4Weight* inj_bf16_opt,
                                const float* Hn, const __half* Hn_h, const int32_t* Hn_qx, const float* Hn_xsc,

@@ -1,3 +1,4 @@
+#include <cstdlib>
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 the YASAKANI authors
 // ============================================================================
@@ -5373,10 +5374,157 @@ cudaError_t q4_dense_gemv_nvfp4(
   return cudaErrorInvalidValue;
 }
 
+#if defined(YSKN_HIP)
+// HIP M=1 Q8_32 GEMV: one wave32 per row, the activation row held in registers (J int4 per lane), weights
+// streamed with non-temporal 16 B loads. 572 GB/s on 2048x4096 against ~380 for k_dt_gemv_q8_m1 (R9700).
+typedef int dt_hip_v4i __attribute__((ext_vector_type(4)));
+__device__ __forceinline__ int dt_hip_q8_pack4(float4 v, float inv) {
+  const uint32_t q0 = static_cast<uint32_t>(max(-127, min(127, __float2int_rn(v.x * inv)))) & 0xFFu;
+  const uint32_t q1 = static_cast<uint32_t>(max(-127, min(127, __float2int_rn(v.y * inv)))) & 0xFFu;
+  const uint32_t q2 = static_cast<uint32_t>(max(-127, min(127, __float2int_rn(v.z * inv)))) & 0xFFu;
+  const uint32_t q3 = static_cast<uint32_t>(max(-127, min(127, __float2int_rn(v.w * inv)))) & 0xFFu;
+  return static_cast<int>(q0 | (q1 << 8) | (q2 << 16) | (q3 << 24));
+}
+// Optional side job in the same launch: CTAs >= n_gemv_ctas compute one BF16 row each of Yab = Wab * xf (K=2048),
+// with the arithmetic of k_linear_bf16_pdl<4> (gdn.ab next to gdn.qkvz; both read the same x).
+__device__ __forceinline__ void dt_hip_bf16_row_k2048(const uint16_t* __restrict__ W, const float* X,
+                                                      float* __restrict__ Y, int row) {
+  __shared__ float s_red[4];
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const uint4* wp = reinterpret_cast<const uint4*>(W + size_t(row) * 2048);
+  const float4* xp = reinterpret_cast<const float4*>(X);
+  const int i0 = warp * 32 + lane;
+  auto dot8 = [](uint4 wv, float4 x0, float4 x1) {
+    return __uint_as_float(wv.x << 16) * x0.x + __uint_as_float(wv.x & 0xFFFF0000u) * x0.y +
+           __uint_as_float(wv.y << 16) * x0.z + __uint_as_float(wv.y & 0xFFFF0000u) * x0.w +
+           __uint_as_float(wv.z << 16) * x1.x + __uint_as_float(wv.z & 0xFFFF0000u) * x1.y +
+           __uint_as_float(wv.w << 16) * x1.z + __uint_as_float(wv.w & 0xFFFF0000u) * x1.w;
+  };
+  const uint4 w0 = wp[i0];
+  const uint4 w1 = wp[i0 + 128];
+  float acc = dot8(w0, xp[2 * i0], xp[2 * i0 + 1]) + dot8(w1, xp[2 * (i0 + 128)], xp[2 * (i0 + 128) + 1]);
+  acc = dt_warp_sum(acc);
+  if (lane == 0) s_red[warp] = acc;
+  __syncthreads();
+  if (warp == 0 && lane == 0) {
+    float tot = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) tot += s_red[k];
+    Y[row] = tot;
+  }
+}
+
+template <int J, bool F32In>
+__global__ void __launch_bounds__(256) k_hip_gemv_q8_m1_xreg(
+    const int8_t* __restrict__ Wq, const __half* __restrict__ Ws,
+    const int4* __restrict__ qx, const float* __restrict__ xsc, float* __restrict__ Y, int N,
+    const float* __restrict__ xf,
+    const uint16_t* __restrict__ Wab = nullptr, float* __restrict__ Yab = nullptr, int n_gemv_ctas = 0) {
+  if (Wab != nullptr && static_cast<int>(blockIdx.x) >= n_gemv_ctas) {
+    dt_hip_bf16_row_k2048(Wab, xf, Yab, static_cast<int>(blockIdx.x) - n_gemv_ctas);
+    return;
+  }
+  // J = K/1024 chunks; lane L owns 32-weight block b = L + 32*j (as in k_dt_gemv_q8_m1), so the int dot, the
+  // fmaf order over j and the xor warp sum are the same and results are bit-identical to that kernel.
+  constexpr int KI4 = J * 64, BLK = J * 32;
+  const int lane = threadIdx.x & 31;
+  const int wave = static_cast<int>((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
+  const int nw = static_cast<int>(((Wab != nullptr ? n_gemv_ctas : gridDim.x) * blockDim.x) >> 5);
+  int4 x0[J], x1[J];
+  float xs[J];
+#pragma unroll
+  for (int j = 0; j < J; ++j) {
+    const int b = lane + 32 * j;
+    if constexpr (F32In) {
+      // Same Q8_32 quantization as k_dt_quant_q8_fast, done per lane for its own block (bit-identical).
+      const float4* xp = reinterpret_cast<const float4*>(xf) + 8 * b;
+      float4 v[8];
+      float am = 0.0f;
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        v[k] = xp[k];
+        am = fmaxf(am, fmaxf(fmaxf(fabsf(v[k].x), fabsf(v[k].y)), fmaxf(fabsf(v[k].z), fabsf(v[k].w))));
+      }
+      const float sc  = am * (1.0f / 127.0f);
+      const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+      x0[j] = make_int4(dt_hip_q8_pack4(v[0], inv), dt_hip_q8_pack4(v[1], inv), dt_hip_q8_pack4(v[2], inv), dt_hip_q8_pack4(v[3], inv));
+      x1[j] = make_int4(dt_hip_q8_pack4(v[4], inv), dt_hip_q8_pack4(v[5], inv), dt_hip_q8_pack4(v[6], inv), dt_hip_q8_pack4(v[7], inv));
+      xs[j] = sc;
+    } else {
+      x0[j] = qx[2 * b]; x1[j] = qx[2 * b + 1]; xs[j] = xsc[b];
+    }
+  }
+  const dt_hip_v4i* W4 = reinterpret_cast<const dt_hip_v4i*>(Wq);
+  for (int r = wave; r < N; r += nw) {
+    dt_hip_v4i w0[J], w1[J];
+    __half sc[J];
+#pragma unroll
+    for (int j = 0; j < J; ++j) {
+      const int b = lane + 32 * j;
+      w0[j] = __builtin_nontemporal_load(W4 + static_cast<size_t>(r) * KI4 + 2 * b);
+      w1[j] = __builtin_nontemporal_load(W4 + static_cast<size_t>(r) * KI4 + 2 * b + 1);
+      sc[j] = Ws[static_cast<size_t>(r) * BLK + b];
+    }
+    float acc = 0.0f;
+#pragma unroll
+    for (int j = 0; j < J; ++j) {
+      int d = __builtin_amdgcn_sudot4(true, w0[j].x, true, x0[j].x, 0, false);
+      d = __builtin_amdgcn_sudot4(true, w0[j].y, true, x0[j].y, d, false);
+      d = __builtin_amdgcn_sudot4(true, w0[j].z, true, x0[j].z, d, false);
+      d = __builtin_amdgcn_sudot4(true, w0[j].w, true, x0[j].w, d, false);
+      d = __builtin_amdgcn_sudot4(true, w1[j].x, true, x1[j].x, d, false);
+      d = __builtin_amdgcn_sudot4(true, w1[j].y, true, x1[j].y, d, false);
+      d = __builtin_amdgcn_sudot4(true, w1[j].z, true, x1[j].z, d, false);
+      d = __builtin_amdgcn_sudot4(true, w1[j].w, true, x1[j].w, d, false);
+      acc = fmaf(static_cast<float>(d), __half2float(sc[j]) * xs[j], acc);
+    }
+    acc = dt_warp_sum(acc);
+    if (lane == 0) Y[r] = acc;
+  }
+}
+static bool dt_hip_gemv_xreg_enabled() {
+  static const bool on = [] { const char* e = std::getenv("YSKN_HIP_GEMV_XREG"); return !(e && e[0] == '0'); }();
+  return on;
+}
+#endif
+
+#if defined(YSKN_HIP)
+bool q4_dense_gemv_q8_m1_f32in(const Q4Q8WeightView& w, const float* x_f32, float* y_out, cudaStream_t stream,
+                               const uint16_t* w_ab_bf16, float* y_ab, int n_ab) {
+  static const bool on = [] { const char* e = std::getenv("YSKN_HIP_GEMV_F32IN"); return !(e && e[0] == '0'); }();
+  if (!on || !dt_hip_gemv_xreg_enabled() || w.N < 2048 || (w.K != 2048 && w.K != 4096)) return false;
+  if (w_ab_bf16 != nullptr) {
+    static const bool ab_on = [] { const char* e = std::getenv("YSKN_HIP_QKVZ_AB"); return !(e && e[0] == '0'); }();
+    if (!ab_on || w.K != 2048 || n_ab <= 0) return false;
+    hipLaunchKernelGGL((k_hip_gemv_q8_m1_xreg<2, true>), dim3(256 + n_ab), dim3(128), 0, stream, w.wq, w.ws, nullptr, nullptr,
+                       y_out, w.N, x_f32, w_ab_bf16, y_ab, 256);
+    return true;
+  }
+  if (w.K == 2048) {
+    hipLaunchKernelGGL((k_hip_gemv_q8_m1_xreg<2, true>), dim3(128), dim3(256), 0, stream, w.wq, w.ws, nullptr, nullptr, y_out, w.N, x_f32);
+  } else {
+    hipLaunchKernelGGL((k_hip_gemv_q8_m1_xreg<4, true>), dim3(128), dim3(256), 0, stream, w.wq, w.ws, nullptr, nullptr, y_out, w.N, x_f32);
+  }
+  return true;
+}
+#endif
+
 cudaError_t q4_dense_gemv_q8(
     const Q4Q8WeightView& w, const int32_t* qx, const float* xsc, float* y_out,
     int T, bool use_pdl, cudaStream_t stream) {
   const int sms = dt_sm_count();
+#if defined(YSKN_HIP)
+  if (T == 1 && w.N >= 2048 && (w.K == 2048 || w.K == 4096) && dt_hip_gemv_xreg_enabled()) {
+    const int4* x4 = reinterpret_cast<const int4*>(qx);
+    if (w.K == 2048) {
+      hipLaunchKernelGGL((k_hip_gemv_q8_m1_xreg<2, false>), dim3(128), dim3(256), 0, stream, w.wq, w.ws, x4, xsc, y_out, w.N, nullptr);
+    } else {
+      hipLaunchKernelGGL((k_hip_gemv_q8_m1_xreg<4, false>), dim3(128), dim3(256), 0, stream, w.wq, w.ws, x4, xsc, y_out, w.N, nullptr);
+    }
+    return cudaGetLastError();
+  }
+#endif
   const int ctas = (w.N <= 2048 && (w.N & 3) == 0) ? (w.N >> 2)
                  : ((w.N > 4096) ? (sms * 6) : (sms * 3));
   if (T == 1) {

@@ -1,3 +1,4 @@
+#include <cstdlib>
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 the YASAKANI authors
 // ============================================================================
@@ -2549,6 +2550,158 @@ inline void launch_lnord_prefill_w2(
   }
 }
 
+#if defined(YSKN_HIP)
+// HIP M=1, no LNORD shared expert: W13 (128 CTAs) -> SwiGLU+rot (1 CTA) -> W2 (128 CTAs) in ONE launch.
+// Later stages load their LUT / eid / first weight tiles, then spin on a counter bumped by the earlier stage.
+// Blocks dispatch in index order, so every producer is resident or done before its consumer spins. The last W2
+// CTA resets the counters (launches on one stream never overlap). Same math as the three kernels it replaces.
+__device__ unsigned g_lno_m1_chain_sync[3] = {0u, 0u, 0u};
+
+__device__ __forceinline__ void lno_chain_signal(unsigned* c) {
+  __syncthreads();
+  if (threadIdx.x == 0) __hip_atomic_fetch_add(c, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+}
+__device__ __forceinline__ void lno_chain_wait(const unsigned* c, unsigned target) {
+  if (threadIdx.x == 0) {
+    while (__hip_atomic_load(c, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < target) __builtin_amdgcn_s_sleep(1);
+  }
+  __syncthreads();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+}
+
+template <int K_W13, int K_W2>
+__global__ void __launch_bounds__(256, 3)
+k_hip_lnord_m1_chain(
+    const uint4* __restrict__ w13_lno, const uint16_t* __restrict__ w13_lut8, int lut13_stride,
+    const float* __restrict__ w13_tau,
+    const uint4* __restrict__ w2_lno, const uint16_t* __restrict__ w2_lut8, int lut2_stride,
+    const float* __restrict__ w2_tau,
+    const int8_t* __restrict__ sg_out_g, const int8_t* __restrict__ sg_out_u, const int8_t* __restrict__ sg_in_w2,
+    const uint32_t* eid, const float* ew, const int8_t* qx, const float* alpha,
+    float* gu_rot, int8_t* qx_act, float* alpha_act, float* __restrict__ out_pair) {
+  __shared__ __align__(16) uint16_t s_lut[4096];
+  __shared__ float s_part[4][16];
+  const int bid  = static_cast<int>(blockIdx.x);
+  const int tid  = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int gi   = lane >> 2;
+  const int tig  = lane & 3;
+
+  if (bid < 128) {  // ---- W13 (k_q4_moe_lnord_w13_m1_1w, routed part) ----
+    constexpr int NU = K_W13 / 2;
+    const int warp_t = warp >> 1;
+    const int ks     = warp & 1;
+    const int g_beg  = ks * 2;
+    const int slot = bid >> 4;
+    const int tile = (bid & 15) * 4 + warp_t;
+    const uint32_t e = q4_ldca_u32(eid + slot);
+    const uint16_t* lut_src = (lut13_stride == 0) ? w13_lut8 : (w13_lut8 + static_cast<size_t>(e) * lut13_stride);
+    for (int i = tid; i < 512; i += 256) reinterpret_cast<uint4*>(s_lut)[i] = __ldg(reinterpret_cast<const uint4*>(lut_src) + i);
+    const size_t e_stride = 64ull * 4 * 2 * NU * 32;
+    const uint4* sp = w13_lno + static_cast<size_t>(e) * e_stride + (static_cast<size_t>(tile) * 4 + g_beg) * 2 * NU * 32 + lane;
+    uint4 nx[NU];
+    #pragma unroll
+    for (int u = 0; u < NU; ++u) nx[u] = lno_ld_u4<true>(sp + 32 * u);
+    __syncthreads();
+    float pacc0, pacc2;
+    lno_tile_m1_body<K_W13, true>(sp, nx, s_lut, qx, alpha, 2, pacc0, pacc2, g_beg);
+    if (ks == 1 && tig == 0) {
+      s_part[warp_t][gi]     = pacc0;
+      s_part[warp_t][gi + 8] = pacc2;
+    }
+    __syncthreads();
+    if (ks == 0 && tig == 0) {
+      const int n0 = tile * 16 + gi;
+      const int n1 = n0 + 8;
+      const float* tau_e = w13_tau + static_cast<size_t>(e) * 1024;
+      float* dst = gu_rot + static_cast<size_t>(slot) * 1024;
+      dst[n0] = __fmul_rn(__fadd_rn(pacc0, s_part[warp_t][gi]),     __ldg(tau_e + n0));
+      dst[n1] = __fmul_rn(__fadd_rn(pacc2, s_part[warp_t][gi + 8]), __ldg(tau_e + n1));
+    }
+    lno_chain_signal(&g_lno_m1_chain_sync[0]);
+    return;
+  }
+
+  if (bid == 128) {  // ---- SwiGLU + W2 rot_in (k_q4_moe_lnord_swiglu_rot_m1<8>) ----
+    const int slot = warp;
+    const uint32_t sg_g_mask  = q4_load_sign16_mask(sg_out_g, lane);
+    const uint32_t sg_u_mask  = q4_load_sign16_mask(sg_out_u, lane);
+    const uint32_t sg_in_mask = q4_load_sign16_mask(sg_in_w2, lane);
+    lno_chain_wait(&g_lno_m1_chain_sync[0], 128u);
+    const float* gp = gu_rot + static_cast<size_t>(slot) * 1024;
+    const float* up = gp + 512;
+    float g[16], u[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      const int c = lane + 32 * i;
+      g[i] = q4_ldca_f32(gp + c);
+      u[i] = q4_ldca_f32(up + c);
+    }
+    if (sg_out_g) {
+      lno_wfwht512(g);
+      #pragma unroll
+      for (int i = 0; i < 16; ++i) g[i] = q4_apply_sign_bit(__fmul_rn(g[i], LNO_K512), sg_g_mask, i);
+    }
+    if (sg_out_u) {
+      lno_wfwht512(u);
+      #pragma unroll
+      for (int i = 0; i < 16; ++i) u[i] = q4_apply_sign_bit(__fmul_rn(u[i], LNO_K512), sg_u_mask, i);
+    }
+    float a[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      const float sv = __fdiv_rn(g[i], __fadd_rn(1.0f, expf(-g[i])));
+      a[i] = q4_apply_sign_bit(__fmul_rn(sv, u[i]), sg_in_mask, i);
+    }
+    lno_wa8_tail(a, qx_act + static_cast<size_t>(slot) * 512, alpha_act + slot);
+    lno_chain_signal(&g_lno_m1_chain_sync[1]);
+    return;
+  }
+
+  {  // ---- W2 (k_q4_moe_lnord_w2_m1_1w, routed part) ----
+    constexpr int NU = K_W2 / 2;
+    const int b2 = bid - 129;
+    const int slot = b2 >> 4;
+    const int tile = (b2 & 15) * 8 + warp;
+    const uint32_t e   = q4_ldca_u32(eid + slot);
+    const float w_slot = q4_ldca_f32(ew + slot);
+    const uint16_t* lut_src = (lut2_stride == 0) ? w2_lut8 : (w2_lut8 + static_cast<size_t>(e) * lut2_stride);
+    for (int i = tid; i < 512; i += 256) reinterpret_cast<uint4*>(s_lut)[i] = __ldg(reinterpret_cast<const uint4*>(lut_src) + i);
+    const size_t e_stride = 128ull * 2 * NU * 32;
+    const uint4* sp = w2_lno + static_cast<size_t>(e) * e_stride + static_cast<size_t>(tile) * 2 * NU * 32 + lane;
+    uint4 nx[NU];
+    #pragma unroll
+    for (int u = 0; u < NU; ++u) nx[u] = lno_ld_u4<true>(sp + 32 * u);
+    lno_chain_wait(&g_lno_m1_chain_sync[1], 1u);
+    float pacc0, pacc2;
+    lno_tile_m1_body<K_W2, true>(sp, nx, s_lut, qx_act + static_cast<size_t>(slot) * 512, alpha_act + slot, 1, pacc0, pacc2);
+    if (tig == 0) {
+      const int n0 = tile * 16 + gi;
+      const int n1 = n0 + 8;
+      const float* tau_e = w2_tau + static_cast<size_t>(e) * 2048;
+      float* dst = out_pair + static_cast<size_t>(slot) * 2048;
+      dst[n0] = __fmul_rn(pacc0, __fmul_rn(__ldg(tau_e + n0), w_slot));
+      dst[n1] = __fmul_rn(pacc2, __fmul_rn(__ldg(tau_e + n1), w_slot));
+    }
+    __syncthreads();
+    if (tid == 0) {
+      const unsigned tk = __hip_atomic_fetch_add(&g_lno_m1_chain_sync[2], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+      if (tk == 127u) {
+        __hip_atomic_store(&g_lno_m1_chain_sync[0], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        __hip_atomic_store(&g_lno_m1_chain_sync[1], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        __hip_atomic_store(&g_lno_m1_chain_sync[2], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+      }
+    }
+  }
+}
+
+static bool lno_hip_chain_enabled() {
+  static const bool on = [] { const char* e = std::getenv("YSKN_HIP_MOE_CHAIN"); return !(e && e[0] == '0'); }();
+  return on;
+}
+#endif
+
 template <int K_SH>
 void dispatch_lnord_fused_sh(
     const float* x, const uint32_t* d_eid, const float* d_ew,
@@ -2569,6 +2722,27 @@ void dispatch_lnord_fused_sh(
   if (T == 1) {
     const int ctas_1w = HAS_SH ? 144 : 128;
     const bool pdl16 = q4_pdl_enabled(16);
+#if defined(YSKN_HIP)
+    if constexpr (!HAS_SH) {
+      if (lno_hip_chain_enabled() && k_w13 == 8 && k_w2 == 8) {
+        if (!pre_rotated_in) {
+          k_q4_lnord_rot_in_a8<false><<<1, 128, 0, s>>>(x, W.sg_in_w13, ws.d_qx_in, ws.d_alpha_in);
+        }
+        hipLaunchKernelGGL((k_hip_lnord_m1_chain<8, 8>), dim3(257), dim3(256), 0, s,
+                           W.w13_lno, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
+                           W.w2_lno, W.w2_lut8, W.w2_lut_stride, W.w2_tau,
+                           W.sg_out_g, W.sg_out_u, W.sg_in_w2,
+                           d_eid, d_ew, ws.d_qx_in, ws.d_alpha_in,
+                           ws.d_gu_rot, ws.d_qx_act, ws.d_alpha_act, ws.d_pair_out);
+        if (hc != nullptr) {
+          launch_combine_hc_norm_dispatch<N_SLOTS, false>(ws.d_pair_out, W.sg_out_w2, hc, 1, s);
+        } else {
+          k_q4_moe_lnord_combine_rot_out<false><<<1, 128, 0, s>>>(ws.d_pair_out, W.sg_out_w2, out_opt);
+        }
+        return;
+      }
+    }
+#endif
     if (pdl16) {
       if (!pre_rotated_in) {
         q4_launch_pdl<16>(dim3(1), dim3(128), 0, s, k_q4_lnord_rot_in_a8<true>,
