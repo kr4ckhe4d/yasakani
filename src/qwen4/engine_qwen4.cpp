@@ -9,6 +9,14 @@
 #include <cstring>
 #include <stdexcept>
 
+// HIP port: the chunk-64 GDN prefill kernel needs 85 KB of shared memory; RDNA has 64 KB per workgroup, so AMD uses the
+// token-by-token state kernel for prefill too (correct, slower prefill).
+#if defined(YSKN_HIP)
+static constexpr bool kQ4GdnChunk64 = false;
+#else
+static constexpr bool kQ4GdnChunk64 = true;
+#endif
+
 namespace yskn_q4 {
 namespace {
 
@@ -1338,7 +1346,7 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
         launch_q4_gdn_conv_l2_ab(d_qkvz_, d_ab_, lw.gdn_conv1d, lw.gdn_conv_st, lw.gdn_A_log, lw.gdn_dt_bias,
                                  q_dst, k_dst, v_dst, b_dst, g_dst, T, st_, /*write_state=*/false, qkvz8_dst);
         launch_q4_gdn_state(q_dst, k_dst, v_dst, b_dst, g_dst, lw.gdn_S, d_gcore_, T, st_, /*write_state=*/false);
-      } else if (T >= 64) {
+      } else if (kQ4GdnChunk64 && T >= 64) {
         launch_q4_gdn_prefill_chunk64(
             d_qkvz_, d_ab_, lw.gdn_conv1d, lw.gdn_conv_st, lw.gdn_A_log, lw.gdn_dt_bias,
             d_gq_, d_gk_, d_gv_, d_gz_, d_gbeta_, d_gg_, lw.gdn_S, d_gcore_, T, gdn_wy_, st_);
