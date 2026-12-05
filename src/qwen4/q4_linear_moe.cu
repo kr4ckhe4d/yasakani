@@ -699,7 +699,9 @@ __device__ __forceinline__ void q4_mma_m16n8k16_bf16(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(YSKN_HIP)
+  yskn_hip_mma::m16n8k16<true>(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile(
       "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
       "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
@@ -1230,18 +1232,26 @@ __global__ void __launch_bounds__(128, 4) k_linear_tc_gemm(
         const int row_x = tg * 8 + groupID;
         const uint32_t b0_h0 = s_x[row_x][tid4];
         const uint32_t b1_h0 = s_x[row_x][4 + tid4];
+#if defined(YSKN_HIP)
+        yskn_hip_mma::m16n8k16<true>(d0[tg], d1[tg], d2[tg], d3[tg], a0_h0, a1_h0, a2_h0, a3_h0, b0_h0, b1_h0);
+#else
         asm volatile(
             "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
             "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
             : "+f"(d0[tg]), "+f"(d1[tg]), "+f"(d2[tg]), "+f"(d3[tg])
             : "r"(a0_h0), "r"(a1_h0), "r"(a2_h0), "r"(a3_h0), "r"(b0_h0), "r"(b1_h0));
+#endif
         const uint32_t b0_h1 = s_x[row_x][8 + tid4];
         const uint32_t b1_h1 = s_x[row_x][12 + tid4];
+#if defined(YSKN_HIP)
+        yskn_hip_mma::m16n8k16<true>(d0[tg], d1[tg], d2[tg], d3[tg], a0_h1, a1_h1, a2_h1, a3_h1, b0_h1, b1_h1);
+#else
         asm volatile(
             "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
             "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
             : "+f"(d0[tg]), "+f"(d1[tg]), "+f"(d2[tg]), "+f"(d3[tg])
             : "r"(a0_h1), "r"(a1_h1), "r"(a2_h1), "r"(a3_h1), "r"(b0_h1), "r"(b1_h1));
+#endif
       }
     }
     __syncthreads();
@@ -2063,7 +2073,9 @@ __device__ __forceinline__ void q4_mma_m16n8k16_f16(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(YSKN_HIP)
+  yskn_hip_mma::m16n8k16<false>(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile(
       "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
       "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
@@ -2078,7 +2090,9 @@ __device__ __forceinline__ void q4_mma_m16n8k32_s8(
     int& d0, int& d1, int& d2, int& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(YSKN_HIP)
+  yskn_hip_mma::m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile(
       "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
       "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"

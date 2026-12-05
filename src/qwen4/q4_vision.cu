@@ -187,6 +187,40 @@ __device__ __forceinline__ u32 e4m3x2_to_bf16x2_scaled(u16 raw2, float sc) {
 #endif
 }
 
+#if defined(YSKN_HIP)
+// HIP port: mma via the shuffle stand-in, ldmatrix via per-lane row pointers (each lane supplies one row address, as in PTX),
+// cp.async as a synchronous 16-byte copy (zero fill when invalid); commit/wait become no-ops.
+__device__ __forceinline__ void mma16816(float* c, const u32* a, u32 b0, u32 b1) {
+  yskn_hip_mma::m16n8k16<true>(c[0], c[1], c[2], c[3], a[0], a[1], a[2], a[3], b0, b1);
+}
+__device__ __forceinline__ void ldsm4(u32* r, const void* p) {
+  const int lane = threadIdx.x & 31;
+  const unsigned long long me = reinterpret_cast<unsigned long long>(p);
+  #pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const unsigned long long rowp = __shfl(me, i * 8 + (lane >> 2), 32);
+    r[i] = reinterpret_cast<const u32*>(rowp)[lane & 3];
+  }
+}
+__device__ __forceinline__ void ldsm4t(u32* r, const void* p) {
+  const int lane = threadIdx.x & 31;
+  const unsigned long long me = reinterpret_cast<unsigned long long>(p);
+  #pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const unsigned long long r0 = __shfl(me, i * 8 + 2 * (lane & 3), 32);
+    const unsigned long long r1 = __shfl(me, i * 8 + 2 * (lane & 3) + 1, 32);
+    const uint16_t lo = reinterpret_cast<const uint16_t*>(r0)[lane >> 2];
+    const uint16_t hi = reinterpret_cast<const uint16_t*>(r1)[lane >> 2];
+    r[i] = static_cast<u32>(lo) | (static_cast<u32>(hi) << 16);
+  }
+}
+__device__ __forceinline__ void cp16(void* smem, const void* g, bool valid) {
+  *reinterpret_cast<uint4*>(smem) = valid ? *reinterpret_cast<const uint4*>(g) : make_uint4(0u, 0u, 0u, 0u);
+}
+__device__ __forceinline__ void cp_commit() {}
+template <int N>
+__device__ __forceinline__ void cp_wait() {}
+#else
 __device__ __forceinline__ void mma16816(float* c, const u32* a, u32 b0, u32 b1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile(
@@ -234,6 +268,7 @@ __device__ __forceinline__ void cp_wait() {
   asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
 #endif
 }
+#endif  // YSKN_HIP
 
 // Compute spatial (row, col) of patch index `s` in (t, bh, bw, my, mx) order.
 __device__ __forceinline__ void patch_rc(int s, int grid_h, int grid_w, int* row, int* col) {

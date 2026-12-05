@@ -21,8 +21,10 @@
 #include <string>
 #include <vector>
 
+#if !defined(YSKN_HIP)
 struct CUstream_st;
 typedef CUstream_st* cudaStream_t;
+#endif
 
 namespace yskn_q4 {
 

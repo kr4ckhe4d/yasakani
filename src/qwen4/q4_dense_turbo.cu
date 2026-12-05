@@ -163,6 +163,37 @@ __device__ __forceinline__ uint2 dt_ldl2pf_u2(const uint2* p) {
 #endif
 }
 
+#if defined(YSKN_HIP)
+// HIP port: plain loads (kernels run in stream order, no PDL); cg/acquire loads use agent-scope atomics (grid barriers).
+__device__ __forceinline__ uint4 dt_ldca_u4(const uint4* p) { return *p; }
+__device__ __forceinline__ int4 dt_ldca_i4(const int4* p) { return *p; }
+__device__ __forceinline__ int32_t dt_ldca_i32(const int32_t* p) { return *p; }
+__device__ __forceinline__ float4 dt_ldca_f4(const float4* p) { return *p; }
+__device__ __forceinline__ float dt_ldca_f32(const float* p) { return *p; }
+__device__ __forceinline__ float dt_ldcg_f32(const float* p) { return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT); }
+__device__ __forceinline__ float4 dt_ldcg_f4(const float4* p) {
+  const float* q = reinterpret_cast<const float*>(p);
+  return make_float4(dt_ldcg_f32(q), dt_ldcg_f32(q + 1), dt_ldcg_f32(q + 2), dt_ldcg_f32(q + 3));
+}
+__device__ __forceinline__ int32_t dt_ldcg_i32(const int32_t* p) { return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT); }
+__device__ __forceinline__ void dt_pdl_wait() {}
+__device__ __forceinline__ void dt_pdl_trigger() {}
+__device__ __forceinline__ uint32_t dt_ld_acq_u32(const uint32_t* p) { return __hip_atomic_load(p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT); }
+__device__ __forceinline__ void dt_gpu_barrier(uint32_t* bar_cnt, uint32_t* bar_gen, uint32_t cur_gen, int n_ctas) {
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    __atomic_thread_fence(__ATOMIC_ACQ_REL);
+    const uint32_t arrived = __hip_atomic_fetch_add(bar_cnt, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+    if (arrived == static_cast<uint32_t>(n_ctas)) {
+      __hip_atomic_store(bar_cnt, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+      __hip_atomic_store(bar_gen, cur_gen + 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    } else {
+      while (__hip_atomic_load(bar_gen, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) == cur_gen) __builtin_amdgcn_s_sleep(1);
+    }
+  }
+  __syncthreads();
+}
+#else
 __device__ __forceinline__ uint4 dt_ldca_u4(const uint4* p) {
   uint4 r;
   asm volatile("ld.global.ca.v4.u32 {%0,%1,%2,%3}, [%4];"
@@ -253,6 +284,7 @@ __device__ __forceinline__ void dt_gpu_barrier(
   }
   __syncthreads();
 }
+#endif  // YSKN_HIP
 
 template <typename KernelT, typename... Args>
 inline cudaError_t dt_launch(
@@ -482,7 +514,9 @@ __device__ __forceinline__ unsigned dt_lno_field(const unsigned* w, int i) {
 }
 
 __device__ __forceinline__ void dt_lno_mma_s8(int* d, const unsigned* a, uint2 b) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(YSKN_HIP)
+  yskn_hip_mma::m16n8k32_s8(d[0], d[1], d[2], d[3], a[0], a[1], a[2], a[3], b.x, b.y);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile(
       "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
       "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
@@ -497,7 +531,9 @@ __device__ __forceinline__ void dt_mma_m16n8k16_f16(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(YSKN_HIP)
+  yskn_hip_mma::m16n8k16<false>(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile(
       "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
       "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
@@ -516,9 +552,13 @@ __device__ __forceinline__ uint32_t dt_e2m1x2_u32(uint32_t byte) {
 }
 
 __device__ __forceinline__ uint32_t dt_ldca_u32(const uint32_t* p) {
+#if defined(YSKN_HIP)
+  return *p;
+#else
   uint32_t r;
   asm volatile("ld.global.ca.u32 %0, [%1];" : "=r"(r) : "l"(p));
   return r;
+#endif
 }
 
 // ============================================================================
@@ -1737,11 +1777,16 @@ k_dt_gemv_lnord_sk2_direct(
   if (tid == 0) {
     // atom.acq_rel.gpu already provides GPU-scope release+acquire (1 MEMBAR + 1 CCTL.IVALL vs 3!).
     uint32_t prev;
+#if defined(YSKN_HIP)
+    prev = __hip_atomic_fetch_add(tile_arr + tile, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+    if (prev == 1u) __hip_atomic_store(tile_arr + tile, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+#else
     asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
                  : "=r"(prev) : "l"(tile_arr + tile) : "memory");
     if (prev == 1u) {
       asm volatile("st.relaxed.gpu.global.u32 [%0], 0;" :: "l"(tile_arr + tile) : "memory");
     }
+#endif
     s_prev = prev;
   }
   __syncthreads();
@@ -3582,7 +3627,11 @@ k_dt_hc_pre_up_mix_tc_m8_pdl(
   if (tid == 0) {
     if (atomicAdd(arrived_cnt, 1u) + 1u == static_cast<uint32_t>(gridDim.x)) {
       *arrived_cnt = 0u;
+#if defined(YSKN_HIP)
+      __hip_atomic_store(slot_gen, gen + 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+#else
       asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(slot_gen), "r"(gen + 1u) : "memory");
+#endif
     }
   }
 }
@@ -3833,6 +3882,14 @@ k_dt_hc_pre_fused_tc_m8(
   if (tid == 0) {
     // atom.acq_rel.gpu already provides GPU-scope release+acquire; st.release on bar_gen releases bar_cnt=0 too!
     uint32_t prev;
+#if defined(YSKN_HIP)
+    prev = __hip_atomic_fetch_add(bar_cnt, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+    if (prev + 1u == 128u) {
+      is_last = true;
+      __hip_atomic_store(bar_cnt, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+      __hip_atomic_store(bar_gen, gen + 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    }
+#else
     asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
                  : "=r"(prev) : "l"(bar_cnt) : "memory");
     if (prev + 1u == 128u) {
@@ -3841,6 +3898,7 @@ k_dt_hc_pre_fused_tc_m8(
       asm volatile("st.release.gpu.global.u32 [%0], %1;"
                    :: "l"(bar_gen), "r"(gen + 1u) : "memory");
     }
+#endif
   }
 
   // ---- PHASE 2: Concurrent 100% Wu Prefetch -> Barrier Wait -> Vectorized SiLU -> 16-Row TC HC_up -> Sigmoid Mix ----
@@ -3876,8 +3934,12 @@ k_dt_hc_pre_fused_tc_m8(
     if (tid == 0 && !is_last) {
       uint32_t g;
       do {
+#if defined(YSKN_HIP)
+        g = __hip_atomic_load(bar_gen, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+#else
         asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
                      : "=r"(g) : "l"(bar_gen) : "memory");
+#endif
       } while (g == gen);
     }
     __syncthreads();

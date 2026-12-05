@@ -157,8 +157,34 @@ option(YSKN_QWEN4_CLI "Build the standalone qwen4_cli binary when YSKN_WITH_QWEN
 set(YSKN_Q4_CUDA_ARCHITECTURES "86;89;120a" CACHE STRING "CUDA SM architectures for yskn_qwen4 (86=RTX 30, 89=RTX 40, 120a=RTX 50 Blackwell)")
 if(YSKN_WITH_QWEN4)
   if(YSKN_HIP)
-    message(FATAL_ERROR "YSKN_WITH_QWEN4 requires NVIDIA CUDA (YSKN_HIP=OFF).")
-  endif()
+    # Experimental HIP port of the Qwen4 engine (branch hip-qwen4): the .cu files are compiled as HIP with the same CUDA->HIP shim
+    # as the main library; the PTX-only paths (mma.sync, mxf4nvf4, TMA, PDL) have portable fallbacks under YSKN_HIP.
+    set(YSKN_Q4_CORE_SRCS
+      src/qwen4/q4_linear_moe.cu src/qwen4/q4_hc_ple.cu src/qwen4/q4_gdn.cu src/qwen4/q4_qsa_rotg4.cu src/qwen4/q4_moe_turbo.cu
+      src/qwen4/q4_moe_lnord.cu src/qwen4/q4_dense_turbo.cu src/qwen4/q4_lnord_dense.cu src/qwen4/q4_dflash2.cu src/qwen4/q4_vision.cu)
+    set(_Q4_HIP_ARCH_FLAGS "")
+    foreach(arch IN LISTS YSKN_HIP_ARCHITECTURES)
+      list(APPEND _Q4_HIP_ARCH_FLAGS "--offload-arch=${arch}")
+    endforeach()
+    set_source_files_properties(${YSKN_Q4_CORE_SRCS} PROPERTIES
+      LANGUAGE CXX
+      COMPILE_OPTIONS "-x;hip;--rocm-path=${ROCM_ROOT};-include;${CMAKE_SOURCE_DIR}/src/hip/compat/cuda_runtime.h;-include;${CMAKE_SOURCE_DIR}/src/hip/compat/q4_hip_extra.h;-O3;-ferror-limit=0;-Wno-unused-result;${_Q4_HIP_ARCH_FLAGS}")
+    add_library(q4_core OBJECT ${YSKN_Q4_CORE_SRCS} src/qwen4/engine_qwen4.cpp)
+    set_target_properties(q4_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_include_directories(q4_core BEFORE PUBLIC src/hip/compat)
+    target_include_directories(q4_core PUBLIC src/qwen4 include third_party src "${ROCM_ROOT}/include")
+    target_compile_definitions(q4_core PUBLIC __HIP_PLATFORM_AMD__=1 YSKN_HIP=1)
+    set_source_files_properties(src/qwen4/engine_qwen4.cpp src/qwen4/qwen4_capi.cpp PROPERTIES
+      COMPILE_OPTIONS "-x;hip;--rocm-path=${ROCM_ROOT};-include;${CMAKE_SOURCE_DIR}/src/hip/compat/cuda_runtime.h;-include;${CMAKE_SOURCE_DIR}/src/hip/compat/q4_hip_extra.h;-O3;-ferror-limit=0;-Wno-unused-result;${_Q4_HIP_ARCH_FLAGS}")
+    add_library(yskn_qwen4 SHARED src/qwen4/qwen4_capi.cpp $<TARGET_OBJECTS:q4_core>)
+    target_compile_definitions(yskn_qwen4 PRIVATE YSKN_Q4_BUILD __HIP_PLATFORM_AMD__=1 YSKN_HIP=1)
+    target_include_directories(yskn_qwen4 BEFORE PRIVATE src/hip/compat)
+    target_include_directories(yskn_qwen4 PRIVATE src/qwen4 include third_party src "${ROCM_ROOT}/include")
+    set_target_properties(yskn_qwen4 PROPERTIES LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    target_link_directories(yskn_qwen4 PRIVATE "${ROCM_ROOT}/lib")
+    target_link_libraries(yskn_qwen4 PRIVATE amdhip64)
+    target_link_options(yskn_qwen4 PRIVATE "--rocm-path=${ROCM_ROOT}" --hip-link ${_Q4_HIP_ARCH_FLAGS} "-Wl,-rpath,${ROCM_ROOT}/lib")
+  else()
   set(YSKN_Q4_GENCODE_FLAGS "")
   foreach(_q4_arch IN LISTS YSKN_Q4_CUDA_ARCHITECTURES)
     string(REGEX REPLACE "-real$" "" _q4_clean "${_q4_arch}")
@@ -229,4 +255,5 @@ if(YSKN_WITH_QWEN4)
     set_target_properties(qwen4_cli PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
     target_link_libraries(qwen4_cli PRIVATE CUDA::cudart)
   endif()
+  endif()  # YSKN_HIP
 endif()

@@ -100,7 +100,9 @@ __device__ __forceinline__ unsigned gdn_f2tf32(float x) {
 }
 
 __device__ __forceinline__ void gdn_mma_tf32(float* d, const unsigned* a, unsigned b0, unsigned b1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(YSKN_HIP)
+  yskn_hip_mma::m16n8k8_tf32(d[0], d[1], d[2], d[3], a[0], a[1], a[2], a[3], b0, b1);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile(
       "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
       "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"

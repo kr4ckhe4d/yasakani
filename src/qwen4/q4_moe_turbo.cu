@@ -75,9 +75,13 @@ __device__ __forceinline__ uint4 ld_w_u4(const uint4* p) {
 }
 
 __device__ __forceinline__ uint16_t ldro_u16(const uint16_t* p) {
+#if defined(YSKN_HIP)
+  return *p;
+#else
   uint16_t r;
   asm volatile("ld.global.nc.u16 %0, [%1];" : "=h"(r) : "l"(p));
   return r;
+#endif
 }
 
 // ---- Blackwell sm_120a hardware FP4/FP8 decode helpers ----
@@ -929,6 +933,9 @@ __device__ __forceinline__ void tc_mma_nvfp4(
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sa), "r"(sb));
 #else
   (void)sum; (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1; (void)sa; (void)sb;
+#if defined(YSKN_HIP)
+  __builtin_trap();  // HIP port: this FP4 tensor-core path must not be selected on AMD
+#endif
 #endif
 }
 
@@ -1150,6 +1157,9 @@ void launch_q4_moe_nvfp4_turbo(
       if (cudaGetDevice(&dev) == cudaSuccess) {
         cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev);
       }
+#if defined(YSKN_HIP)
+      cc_major = 0;  // HIP port: no FP4 block-scale MMA on AMD (gfx12 also reports major 12): use the grouped CUDA-core path
+#endif
       if (cc_major < 12) {
         path = Q4MoeForcePath::GROUPED_REUSE;
       } else {

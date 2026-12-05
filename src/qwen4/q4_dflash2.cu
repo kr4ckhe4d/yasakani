@@ -178,7 +178,9 @@ __device__ __forceinline__ void dfl_mma_m16n8k16_bf16(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(YSKN_HIP)
+  yskn_hip_mma::m16n8k16<true>(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
   asm volatile(
       "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
       "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
@@ -194,7 +196,9 @@ __device__ __forceinline__ void dfl_mma_m16n8k32_s8(
     int& d0, int& d1, int& d2, int& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(YSKN_HIP)
+  yskn_hip_mma::m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
   asm volatile(
       "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
       "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"

@@ -112,7 +112,9 @@ __device__ __forceinline__ unsigned lnod_field(const unsigned* w, int i) {
 }
 
 __device__ __forceinline__ void lnod_mma_s8(int* d, const unsigned* a, uint2 b) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(YSKN_HIP)
+  yskn_hip_mma::m16n8k32_s8(d[0], d[1], d[2], d[3], a[0], a[1], a[2], a[3], b.x, b.y);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile(
       "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
       "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"

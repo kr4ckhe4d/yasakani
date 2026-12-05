@@ -23,6 +23,76 @@ __device__ __forceinline__ float q4_warp_max(float v) {
   return v;
 }
 
+#if defined(YSKN_HIP)
+// HIP port: AMD has no PTX cache-hint loads and no PDL. Kernels run in stream order, so plain loads are coherent.
+// Weight streams use nontemporal loads (GLC/SLC hints) so they do not push activations out of the caches.
+template <typename T> __device__ __forceinline__ T q4_ld_plain(const T* p) { return *p; }
+template <typename T> __device__ __forceinline__ T q4_ld_nt(const T* p) { return __builtin_nontemporal_load(p); }
+__device__ __forceinline__ uint4 q4_nt_u4(const uint4* p) {
+  const uint32_t* q = reinterpret_cast<const uint32_t*>(p);
+  return make_uint4(__builtin_nontemporal_load(q), __builtin_nontemporal_load(q + 1), __builtin_nontemporal_load(q + 2), __builtin_nontemporal_load(q + 3));
+}
+__device__ __forceinline__ uint4 q4_ldl2pf_u4(const uint4* p) { return *p; }
+__device__ __forceinline__ uint4 q4_ld_evict_u4(const uint4* p) { return q4_nt_u4(p); }
+__device__ __forceinline__ uint2 q4_ld_evict_u2(const uint2* p) {
+  const uint32_t* q = reinterpret_cast<const uint32_t*>(p);
+  return make_uint2(__builtin_nontemporal_load(q), __builtin_nontemporal_load(q + 1));
+}
+__device__ __forceinline__ uint32_t q4_ld_evict_u32(const uint32_t* p) { return __builtin_nontemporal_load(p); }
+__device__ __forceinline__ float4 q4_ldro_f4(const float4* p) { return *p; }
+__device__ __forceinline__ int32_t q4_ldro_s8(const int8_t* p) { return *p; }
+__device__ __forceinline__ uint32_t q4_load_sign16_mask(const int8_t* __restrict__ sp, int lane) {
+  if (!sp) return 0u;
+  uint32_t mask = 0u;
+  #pragma unroll
+  for (int i = 0; i < 16; ++i) mask |= (static_cast<uint32_t>(static_cast<int32_t>(sp[lane + 32 * i])) >> 31) << i;
+  return mask;
+}
+__device__ __forceinline__ float q4_apply_sign_bit(float v, uint32_t mask, int i) {
+  const uint32_t flip = (mask << (31 - i)) & 0x80000000u;
+  return __uint_as_float(__float_as_uint(v) ^ flip);
+}
+__device__ __forceinline__ uint4 q4_transpose4x4_u4(uint4 v, int tig) {
+  const bool p = (tig & 1) != 0;
+  const uint32_t e0 = __shfl_xor_sync(0xffffffffu, p ? v.x : v.y, 1);
+  const uint32_t e1 = __shfl_xor_sync(0xffffffffu, p ? v.z : v.w, 1);
+  const uint32_t a = p ? e0 : v.x;
+  const uint32_t b = p ? v.y : e0;
+  const uint32_t c = p ? e1 : v.z;
+  const uint32_t d = p ? v.w : e1;
+  const bool q = (tig & 2) != 0;
+  const uint32_t f0 = __shfl_xor_sync(0xffffffffu, q ? a : c, 2);
+  const uint32_t f1 = __shfl_xor_sync(0xffffffffu, q ? b : d, 2);
+  return make_uint4(q ? f0 : a, q ? f1 : b, q ? c : f0, q ? d : f1);
+}
+__device__ __forceinline__ int4 q4_ldl2pf_i4(const int4* p) { return *p; }
+__device__ __forceinline__ uint4 q4_ldcs_u4(const uint4* p) { return *p; }
+__device__ __forceinline__ int4 q4_ldcs_i4(const int4* p) { return *p; }
+__device__ __forceinline__ uint2 q4_ldcs_u2(const uint2* p) { return *p; }
+__device__ __forceinline__ uint32_t q4_ldl2pf_u32(const uint32_t* p) { return *p; }
+__device__ __forceinline__ float q4_ldl2pf_f32(const float* p) { return *p; }
+__device__ __forceinline__ void q4_stcs_f32(float* p, float v) { __builtin_nontemporal_store(v, p); }
+__device__ __forceinline__ uint16_t q4_ldcs_u16(const uint16_t* p) { return *p; }
+__device__ __forceinline__ uint8_t q4_ldcs_u8(const uint8_t* p) { return *p; }
+__device__ __forceinline__ uint4 q4_ldca_u4(const uint4* p) { return *p; }
+__device__ __forceinline__ float4 q4_ldca_f4(const float4* p) { return *p; }
+__device__ __forceinline__ float2 q4_ldca_f2(const float2* p) { return *p; }
+__device__ __forceinline__ float q4_ldca_f32(const float* p) { return *p; }
+__device__ __forceinline__ uint32_t q4_ldca_u32(const uint32_t* p) { return *p; }
+__device__ __forceinline__ int32_t q4_ldca_i32(const int32_t* p) { return *p; }
+__device__ __forceinline__ uint64_t q4_ldca_u64(const uint64_t* p) { return *p; }
+__device__ __forceinline__ int4 q4_ldca_i4(const int4* p) { return *p; }
+// cg loads read data other workgroups of the same kernel may have written (grid barriers): bypass the non-coherent L0.
+__device__ __forceinline__ float q4_ldcg_f32(const float* p) { return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT); }
+__device__ __forceinline__ uint32_t q4_ldcg_u32(const uint32_t* p) { return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT); }
+__device__ __forceinline__ int32_t q4_ldcg_i32(const int32_t* p) { return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT); }
+__device__ __forceinline__ float4 q4_ldcg_f4(const float4* p) {
+  const float* q = reinterpret_cast<const float*>(p);
+  return make_float4(q4_ldcg_f32(q), q4_ldcg_f32(q + 1), q4_ldcg_f32(q + 2), q4_ldcg_f32(q + 3));
+}
+__device__ __forceinline__ void q4_pdl_trigger() {}
+__device__ __forceinline__ void q4_pdl_wait() {}
+#else
 // Cache-streaming PTX loads (L1::no_allocate + L2::256B prefetch for reused/shared weights on Blackwell!)
 __device__ __forceinline__ uint4 q4_ldl2pf_u4(const uint4* p) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
@@ -279,6 +349,8 @@ __device__ __forceinline__ void q4_pdl_wait() {
 #endif
 }
 
+#endif  // YSKN_HIP
+
 // PDL domain bits for runtime verification/bisect:
 //   bit0(1)=HC, bit1(2)=GDN, bit2(4)=QSA, bit3(8)=Linear/Router/Head, bit4(16)=MoE_W13_W2, bit5(32)=Argmax
 extern int g_q4_pdl_mask;
@@ -333,6 +405,23 @@ inline void q4_launch_pdl(dim3 grid, dim3 block, size_t smem, cudaStream_t s, Ke
 // CUDA-Graph-safe sense-reversing GPU-scope barrier (zero host reset across infinite graph replays!).
 // Requires gridDim.x == n_ctas <= max_resident_ctas (e.g. <= num_sms).
 // Each barrier site uses a dedicated pair (bar_cnt, bar_gen) spaced >= 128B apart.
+#if defined(YSKN_HIP)
+__device__ __forceinline__ void q4_gpu_barrier(int32_t* bar_cnt, int32_t* bar_gen, int n_ctas) {
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    const int32_t cur_gen = __hip_atomic_load(bar_gen, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+    __atomic_thread_fence(__ATOMIC_ACQ_REL);
+    const int32_t arrived = __hip_atomic_fetch_add(bar_cnt, 1, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1;
+    if (arrived == n_ctas) {
+      __hip_atomic_store(bar_cnt, 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+      __hip_atomic_store(bar_gen, cur_gen + 1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    } else {
+      while (__hip_atomic_load(bar_gen, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) == cur_gen) __builtin_amdgcn_s_sleep(1);
+    }
+  }
+  __syncthreads();
+}
+#else
 __device__ __forceinline__ void q4_gpu_barrier(int32_t* bar_cnt, int32_t* bar_gen, int n_ctas) {
   __syncthreads();
   if (threadIdx.x == 0) {
@@ -352,6 +441,7 @@ __device__ __forceinline__ void q4_gpu_barrier(int32_t* bar_cnt, int32_t* bar_ge
   }
   __syncthreads();
 }
+#endif
 
 __device__ __forceinline__ float q4_e4m3_f32(uint8_t b) {
   const uint16_t h = uint16_t(((uint32_t(b) & 0x80u) << 8) | ((uint32_t(b) & 0x7Fu) << 7));
