@@ -12,6 +12,7 @@
 #define cudaEventRecordExternal hipEventRecordExternal
 #define cudaEventRecordWithFlags hipEventRecordWithFlags
 #define cudaSharedmemCarveoutMaxShared 100
+#define cudaLaunchCooperativeKernel hipLaunchCooperativeKernel
 
 enum cudaLaunchAttributeID {
   cudaLaunchAttributeProgrammaticStreamSerialization = 1,

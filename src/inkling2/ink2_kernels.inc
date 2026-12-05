@@ -874,7 +874,13 @@ KERNEL(exp2, ExpArgs) {
     for (int j = 0; j < a.k; ++j) o = o + dots[j] * a.wt[j];
     a.y[h] = o;
     if (a.cw) {
+#if defined(YSKN_HIP)
+      // HIP: a non-null xrow (never read: row 0 only reads the ring). With a literal null ROCm 7.2's clang crashes in
+      // simplifycfg on this kernel (TryToSimplifyUncondBranchFromEmptyBlock).
+      float cv = k_conv1(a.chist, a.hr > 0 ? a.hr : a.K - 1, a.cw, a.cres, 0, o, h, a.rows, a.K, a.st->pos, a.cdiv);
+#else
       float cv = k_conv1(a.chist, a.hr > 0 ? a.hr : a.K - 1, a.cw, 0, 0, o, h, a.rows, a.K, a.st->pos, a.cdiv);
+#endif
       a.cout[h] = a.cres[h] + cv;
     }
   }

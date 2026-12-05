@@ -16,6 +16,9 @@
 //   k_attn      bidirectional flash attention, 16 heads of 64, FP32 online softmax, BF16 P and V products
 // Every reduction runs in a fixed order (no atomics, no split sums), so one image always gives the same bits.
 #include <cuda_runtime.h>
+#if defined(YSKN_HIP)
+#include "ink2_hip_ptx.h"
+#endif
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <mma.h>
@@ -140,6 +143,8 @@ __device__ __forceinline__ void mma16816(float* c, const unsigned* a, unsigned b
       "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
       : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#elif defined(YSKN_HIP)
+  yskn_ink2_hip::mma16816(c, a, b0, b1);
 #endif
 }
 __device__ __forceinline__ void ldsm4(unsigned* r, const void* p) {
@@ -147,6 +152,8 @@ __device__ __forceinline__ void ldsm4(unsigned* r, const void* p) {
   unsigned a = (unsigned)__cvta_generic_to_shared(p);
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+#elif defined(YSKN_HIP)
+  yskn_ink2_hip::ldsm4(r, p);
 #endif
 }
 __device__ __forceinline__ void ldsm4t(unsigned* r, const void* p) {
@@ -154,6 +161,8 @@ __device__ __forceinline__ void ldsm4t(unsigned* r, const void* p) {
   unsigned a = (unsigned)__cvta_generic_to_shared(p);
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+#elif defined(YSKN_HIP)
+  yskn_ink2_hip::ldsm4t(r, p);
 #endif
 }
 // 16-byte asynchronous copy global -> shared; with valid false the 16 bytes are zero-filled and nothing is read.
@@ -162,6 +171,8 @@ __device__ __forceinline__ void cp16(void* smem, const void* g, bool valid) {
   unsigned s = (unsigned)__cvta_generic_to_shared(smem);
   int n = valid ? 16 : 0;
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(s), "l"(g), "r"(n));
+#elif defined(YSKN_HIP)
+  yskn_ink2_hip::cp16(smem, g, valid);
 #endif
 }
 __device__ __forceinline__ void cp_commit() {

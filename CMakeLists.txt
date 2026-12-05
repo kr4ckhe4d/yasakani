@@ -152,6 +152,40 @@ endif()
 
 # Qwen4-35B-A3B MoE engine library (`yskn_qwen4.dll` / `libyskn_qwen4.so`) + native Vision Tower (`q4_vision.cu`).
 # Off by default so standard `yskn` builds are unchanged; enable with -DYSKN_WITH_QWEN4=ON.
+# Experimental HIP port of the Inkling-2 Mini engine library (src/inkling2, branch hip-inkling2): libyskn_inkling2.so,
+# found by the Python package through $YASAKANI_INK2_DLL. Same CUDA->HIP shim as the Qwen4 port; the PTX helpers
+# (mma.sync, ldmatrix, cp.async) use the stand-ins of src/hip/compat/ink2_hip_ptx.h, PDL and L2 hints are no-ops.
+# The CUDA build of this library stays src/inkling2/build_linux.sh / build.cmd.
+option(YSKN_HIP_INK2 "Build libyskn_inkling2.so with HIP (needs YSKN_HIP=ON)" OFF)
+if(YSKN_HIP_INK2)
+  if(NOT YSKN_HIP)
+    message(FATAL_ERROR "YSKN_HIP_INK2 needs YSKN_HIP=ON (on CUDA use src/inkling2/build_linux.sh)")
+  endif()
+  set(_INK2_HIP_ARCH_FLAGS "")
+  foreach(arch IN LISTS YSKN_HIP_ARCHITECTURES)
+    list(APPEND _INK2_HIP_ARCH_FLAGS "--offload-arch=${arch}")
+  endforeach()
+  set(_INK2_HIP_COMMON "-x;hip;--rocm-path=${ROCM_ROOT};-include;${CMAKE_SOURCE_DIR}/src/hip/compat/cuda_runtime.h;-include;${CMAKE_SOURCE_DIR}/src/hip/compat/q4_hip_extra.h;-ferror-limit=0;-Wno-unused-result;${_INK2_HIP_ARCH_FLAGS}")
+  # build_linux.sh: -fmad=false for every kernel file but ink2_fast.cu (default contraction there)
+  set_source_files_properties(src/inkling2/ink2_cuda.cu src/inkling2/ink2_micro.cu src/inkling2/ink2_vision.cu PROPERTIES
+    LANGUAGE CXX COMPILE_OPTIONS "${_INK2_HIP_COMMON};-O3;-ffp-contract=off")
+  set_source_files_properties(src/inkling2/ink2_fast.cu PROPERTIES
+    LANGUAGE CXX COMPILE_OPTIONS "${_INK2_HIP_COMMON};-O3;-ffp-contract=fast")
+  set_source_files_properties(src/inkling2/ink2_engine.cpp src/inkling2/ink2_selftest.cpp src/inkling2/ink2_host_stub_linux.cpp PROPERTIES
+    COMPILE_OPTIONS "${_INK2_HIP_COMMON};-O2;-ffp-contract=off")
+  add_library(yskn_inkling2 SHARED
+    src/inkling2/ink2_cuda.cu src/inkling2/ink2_micro.cu src/inkling2/ink2_vision.cu src/inkling2/ink2_fast.cu
+    src/inkling2/ink2_engine.cpp src/inkling2/ink2_selftest.cpp src/inkling2/ink2_host_stub_linux.cpp)
+  target_compile_definitions(yskn_inkling2 PRIVATE __HIP_PLATFORM_AMD__=1 YSKN_HIP=1 INK2_WITH_CUDA INK2_WITH_VISION)
+  target_include_directories(yskn_inkling2 BEFORE PRIVATE src/hip/compat)
+  target_include_directories(yskn_inkling2 PRIVATE src/inkling2 "${ROCM_ROOT}/include")
+  set_target_properties(yskn_inkling2 PROPERTIES LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+    CXX_VISIBILITY_PRESET hidden)
+  target_link_directories(yskn_inkling2 PRIVATE "${ROCM_ROOT}/lib")
+  target_link_libraries(yskn_inkling2 PRIVATE amdhip64 pthread dl rt)
+  target_link_options(yskn_inkling2 PRIVATE "--rocm-path=${ROCM_ROOT}" --hip-link ${_INK2_HIP_ARCH_FLAGS} "-Wl,-rpath,${ROCM_ROOT}/lib")
+endif()
+
 option(YSKN_WITH_QWEN4 "Build the Qwen4-35B-A3B engine library (yskn_qwen4.dll / libyskn_qwen4.so)" OFF)
 option(YSKN_QWEN4_CLI "Build the standalone qwen4_cli binary when YSKN_WITH_QWEN4=ON" OFF)
 set(YSKN_Q4_CUDA_ARCHITECTURES "86;89;120a" CACHE STRING "CUDA SM architectures for yskn_qwen4 (86=RTX 30, 89=RTX 40, 120a=RTX 50 Blackwell)")

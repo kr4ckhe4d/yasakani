@@ -112,6 +112,9 @@ struct CudaBackend : Backend {
       draft_l2_bytes = 0;
       return true;
     }
+#if defined(YSKN_HIP)
+    return false;  // HIP: no persisting-L2 access policy window
+#else
     int window = 0;
     size_t reserved = 0;
     if (cudaDeviceGetAttribute(&window, cudaDevAttrMaxAccessPolicyWindowSize, dev_id) != cudaSuccess ||
@@ -122,6 +125,7 @@ struct CudaBackend : Backend {
     if (static_cast<size_t>(window) < bytes) bytes = static_cast<size_t>(window);
     draft_l2_bytes = bytes;
     return true;
+#endif
   }
   int packed_prompt = 0;  // 0 off, 1 TC GEMM (BF16 on sm_80+, FP16 WMMA on Volta), 2 legacy scalar prompt_packed
   bool set_packed_prompt(int mode) override {
@@ -196,6 +200,7 @@ struct CudaBackend : Backend {
   void run(int kid, const void* args, int grid, int block) override {
     if (failed) return;
     bind_dev();
+#if !defined(YSKN_HIP)
     if (kid == KID_dfold && draft_l2_bytes) {
       const auto& a = *static_cast<const DFoldArgs*>(args);
       const void* weights = a.fp ? static_cast<const void*>(a.fp) : a.f16 ? static_cast<const void*>(a.f16) : a.f32;
@@ -219,6 +224,7 @@ struct CudaBackend : Backend {
       if (error != cudaSuccess) fail("drafter cache hint", error);
       return;
     }
+#endif
     if (packed_prompt == 1 &&
         (kid == KID_pgemvcm || kid == KID_pgemvcm8 || kid == KID_pgemvcm4 || kid == KID_pgemvcm2 ||
          kid == KID_pgemvc || kid == KID_pgemvc8 || kid == KID_pgemvc4 || kid == KID_pgemvc2 ||

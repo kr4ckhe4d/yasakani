@@ -27,7 +27,11 @@ __device__ __forceinline__ void f2_trigger() {
   asm volatile("griddepcontrol.launch_dependents;" :::);
 #endif
 }
+#if defined(YSKN_HIP)
+__device__ __forceinline__ void f2_pf_line(const void* p) { (void)p; }  // HIP: no L2 prefetch instruction on RDNA
+#else
 __device__ __forceinline__ void f2_pf_line(const void* p) { asm volatile("prefetch.global.L2 [%0];" ::"l"(p)); }
+#endif
 __device__ __forceinline__ void f2_pf_bulk(const void* p, unsigned n) {
 #if F2_SM90
   asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(p), "r"(n) : "memory");

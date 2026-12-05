@@ -8,6 +8,9 @@
 //   2. prompt_packed (packed_prefill = 2): legacy scalar FP32 FMA path kept as
 //      fallback / A-B baseline.
 #include <cuda_bf16.h>
+#if defined(YSKN_HIP)
+#include "ink2_hip_ptx.h"
+#endif
 
 namespace {
 constexpr int prompt_out = 16;
@@ -35,6 +38,8 @@ __device__ __forceinline__ void pp_mma_m16n8k16(float* c, const unsigned* a, uns
       "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
       : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#elif defined(YSKN_HIP)
+  yskn_ink2_hip::mma16816(c, a, b0, b1);
 #endif
 }
 

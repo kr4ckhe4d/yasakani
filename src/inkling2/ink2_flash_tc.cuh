@@ -6,6 +6,9 @@
 // BF16), softmax in FP32 registers. Same grid, range and split outputs as attn_flash (ink2_flash_attn.inc).
 // Needs sm_80 or newer (mma.sync bf16, ldmatrix); every architecture of the build is (8.6, 8.9, 12.0).
 #include <cuda_bf16.h>
+#if defined(YSKN_HIP)
+#include "ink2_hip_ptx.h"
+#endif
 
 __device__ __forceinline__ unsigned ftc_pack(float lo, float hi) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -22,6 +25,8 @@ __device__ __forceinline__ void ftc_mma(float* c, const unsigned* a, unsigned b0
       "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
       : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#elif defined(YSKN_HIP)
+  yskn_ink2_hip::mma16816(c, a, b0, b1);
 #endif
 }
 
@@ -31,6 +36,8 @@ __device__ __forceinline__ void ftc_ldsm4t(unsigned* r, const void* p) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                : "r"(addr));
+#elif defined(YSKN_HIP)
+  yskn_ink2_hip::ldsm4t(r, p);
 #endif
 }
 

@@ -59,9 +59,13 @@ __device__ __forceinline__ float fx_xsum(float v) {
 // fx_xsum (a + b == b + a bit for bit). Lane l returns the sum of value (l >> 1) & 15.
 // selp in PTX: keeps both values in registers (a C select of array elements can turn the array into local memory)
 __device__ __forceinline__ float fx_sel(int p, float a, float b) {
+#if defined(YSKN_HIP)
+  return p ? a : b;  // HIP: a plain select (v_cndmask) also keeps both in registers
+#else
   float r;
   asm("{ .reg .pred q; setp.ne.s32 q, %3, 0; selp.f32 %0, %1, %2, q; }" : "=f"(r) : "f"(a), "f"(b), "r"(p));
   return r;
+#endif
 }
 template <int N>
 __device__ __forceinline__ void fx_half(float* v, int lane, int off) {
@@ -111,13 +115,21 @@ __device__ __forceinline__ void fx2_wait(const F2Launch& l) {
 }
 __device__ __forceinline__ void fx2_span(const void* p, size_t n) {  // [p, p + n) into L2, by the threads of the block
   const size_t a0 = (size_t)p & ~(size_t)127, a1 = (size_t)p + n;
-  for (size_t o = a0 + (size_t)threadIdx.x * 128; o < a1; o += (size_t)blockDim.x * 128) asm volatile("prefetch.global.L2 [%0];" ::"l"((const void*)o));
+  for (size_t o = a0 + (size_t)threadIdx.x * 128; o < a1; o += (size_t)blockDim.x * 128) {
+#if !defined(YSKN_HIP)  // HIP: no L2 prefetch instruction on RDNA; the span hint is dropped
+    asm volatile("prefetch.global.L2 [%0];" ::"l"((const void*)o));
+#endif
+  }
 }
 __device__ __forceinline__ float4 fx_ld4(const float* p) { return __ldg((const float4*)p); }
 // The code word as seen inside a loop over pairs: an empty volatile asm, so the decoding is not hoisted out of the loop
 // (16 rows x 16 decoded values would not fit in the registers).
 __device__ __forceinline__ unsigned long long fx_opaque(unsigned long long c) {
+#if defined(YSKN_HIP)
+  asm volatile("" : "+v"(c));
+#else
   asm volatile("" : "+l"(c));
+#endif
   return c;
 }
 
@@ -553,7 +565,9 @@ __device__ __forceinline__ void fx2_spans(const F2Spans& s) {
     const long long nl = (long long)((a1 - a0 + 127) >> 7);
     for (long long q = g; q < nl; q += nt) {
       const void* ad = (const void*)(a0 + ((size_t)q << 7));
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(YSKN_HIP)
+      (void)ad;  // HIP: no L2 prefetch instruction on RDNA
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
       if (s.evict_last) asm volatile("prefetch.global.L2::evict_last [%0];" ::"l"(ad));
       else asm volatile("prefetch.global.L2 [%0];" ::"l"(ad));
 #else
