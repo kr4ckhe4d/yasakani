@@ -46,6 +46,16 @@ __global__ void k_mma_s8(const uint32_t* A, const uint32_t* B, int* D) {
   yskn_hip_mma::m16n8k32_s8(d0, d1, d2, d3, A[l * 4 + 0], A[l * 4 + 1], A[l * 4 + 2], A[l * 4 + 3], B[l * 2 + 0], B[l * 2 + 1]);
   D[l * 4 + 0] = d0; D[l * 4 + 1] = d1; D[l * 4 + 2] = d2; D[l * 4 + 3] = d3;
 }
+__global__ void k_ks_s8(const uint32_t* A, const uint32_t* B, int* D, int nc) {
+  const int l = threadIdx.x;
+  const unsigned a[4] = {A[l * 4 + 0], A[l * 4 + 1], A[l * 4 + 2], A[l * 4 + 3]};
+  const uint2 b = make_uint2(B[l * 2 + 0], B[l * 2 + 1]);
+  yskn_hip_mma::KsAcc8 acc; yskn_hip_mma::ks_zero(acc);
+  yskn_hip_mma::ks_mma(acc, a, b, nc);
+  yskn_hip_mma::ks_mma(acc, a, b, nc);
+  int d[4]; yskn_hip_mma::ks_take(acc, d, nc);
+  D[l * 4 + 0] = d[0]; D[l * 4 + 1] = d[1]; D[l * 4 + 2] = d[2]; D[l * 4 + 3] = d[3];
+}
 __global__ void k_mma_tf32(const uint32_t* A, const uint32_t* B, float* D) {
   const int l = threadIdx.x;
   float d0 = 1.f, d1 = 2.f, d2 = 3.f, d3 = 4.f;
@@ -135,6 +145,18 @@ int main() {
     }
     printf("mma m16n8k32 s8  : %d mismatches %s\n", bad, bad ? "FAIL" : "OK");
     fails += bad != 0;
+    for (int nc : {1, 3, 8}) {  // deferred k-slice accumulator: two mma steps, live columns < nc, others 0
+      hipLaunchKernelGGL(k_ks_s8, 1, 32, 0, 0, dA, dB, dI, nc);
+      CK(hipMemcpy(D, dI, 512, hipMemcpyDeviceToHost));
+      int kbad = 0;
+      for (int l = 0; l < 32; ++l) for (int i = 0; i < 4; ++i) {
+        int row, col; c_pos(l, i, row, col);
+        int ref = 0; if (col < nc) for (int k = 0; k < 32; ++k) ref += 2 * Am[row][k] * Bm[k][col];
+        kbad += ref != D[l * 4 + i];
+      }
+      printf("k-slice s8 nc=%d  : %d mismatches %s\n", nc, kbad, kbad ? "FAIL" : "OK");
+      fails += kbad != 0;
+    }
   }
 
   {  // tf32 m16n8k8: a0 (g,t) a1 (g+8,t) a2 (g,t+4) a3 (g+8,t+4); b0 (t,g) b1 (t+4,g)

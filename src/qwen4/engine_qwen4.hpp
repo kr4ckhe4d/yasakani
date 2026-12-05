@@ -609,6 +609,16 @@ class EngineQwen4 {
   void profile_decode(int iters = 16);
   void profile_verify_m8(int iters = 16);
   void get_logits(std::vector<float>& out);
+  // Debug (HIP port parity checks): run 8 tokens through the M=8 verify forward at the current position without committing
+  // state; returns the final hidden rows [8][H] and the verify argmax tokens. debug_hidden copies the last M=1 hidden row.
+  void debug_verify8(const int32_t* ids8, float* hid_out, int32_t* argmax_out);
+  void debug_hidden(float* hid_out);
+  // Debug: when set, forward_tokens appends row dbg_row of the residual stream d_H_ (8192 floats) after the embedding and after
+  // every layer (needs a non-graph launch).
+  void debug_set_layer_dump(std::vector<float>* dump, int row) { dbg_dump_ = dump; dbg_row_ = row; }
+  std::vector<float>* dbg_dump_ = nullptr;
+  int dbg_row_ = 0;
+  void dbg_dump_H(int T);
   const HybridLookupStats& hybrid_lookup_stats() const { return hybrid_.stats(); }
   void print_hybrid_lookup_stats() const { hybrid_.print_stats(stdout); }
 

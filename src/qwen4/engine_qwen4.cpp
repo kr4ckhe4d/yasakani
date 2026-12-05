@@ -1661,6 +1661,7 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
       dflash_->capture_tap(i, d_H_, T, 0);
     }
 
+    dbg_dump_H(T);
     if (out_chk && (i == 0 || i == 1 || i == 2 || i == 3 || i == 19 || i == 23 || i == 27 || i == 31 || i == 35 || i == 39)) {
       std::vector<float> h_last(8192);
       ck(cudaMemcpyAsync(h_last.data(), d_H_ + size_t(T - 1) * 8192, 8192 * sizeof(float), cudaMemcpyDeviceToHost, st_), "chk copy");
@@ -2143,6 +2144,35 @@ SpecRoundResult EngineQwen4::decode_speculative_round(
   res.n_accepted = n_draft_acc;
   res.stopped = hit_stop;
   return res;
+}
+
+void EngineQwen4::debug_verify8(const int32_t* ids8, float* hid_out, int32_t* argmax_out) {
+  ensure_verify_buffers();
+  const int pos0 = pos_;
+  const bool sparse_now = (pos0 + 8 > 2051);
+  const int need_gcap = sparse_now ? std::min((max_ctx_ + 3) / 4, (((pos0 + 8) / 4 + 4095) / 4096) * 4096) : 0;
+  std::memcpy(h_ver_pin_, ids8, 8 * sizeof(int32_t));
+  Q4DFlash2::set_verify_ids8_pos_async(d_ids_, ids8, d_pos0_, pos0, st_);
+  if (ple_is_mmap_) stage_ple_mmap_async(ids8, 8);
+  forward_tokens(8, true, nullptr, need_gcap, /*verify_m8=*/true);
+  ck(cudaMemcpyAsync(argmax_out, d_ver_toks_out_, 8 * sizeof(int32_t), cudaMemcpyDeviceToHost, st_), "dbg v8 tok");
+  ck(cudaMemcpyAsync(hid_out, d_x_, size_t(8) * H_ * sizeof(float), cudaMemcpyDeviceToHost, st_), "dbg v8 hid");
+  ck(cudaStreamSynchronize(st_), "dbg v8 sync");
+  ple_stage_busy_ = false;
+}
+
+void EngineQwen4::dbg_dump_H(int T) {
+  if (!dbg_dump_) return;
+  const size_t off = dbg_dump_->size();
+  dbg_dump_->resize(off + 8192);
+  ck(cudaMemcpyAsync(dbg_dump_->data() + off, d_H_ + size_t(std::min(dbg_row_, T - 1)) * 8192, 8192 * sizeof(float),
+                     cudaMemcpyDeviceToHost, st_), "dbg dump");
+  ck(cudaStreamSynchronize(st_), "dbg dump sync");
+}
+
+void EngineQwen4::debug_hidden(float* hid_out) {
+  ck(cudaMemcpyAsync(hid_out, d_x_, size_t(H_) * sizeof(float), cudaMemcpyDeviceToHost, st_), "dbg hid");
+  ck(cudaStreamSynchronize(st_), "dbg hid sync");
 }
 
 void EngineQwen4::get_logits(std::vector<float>& out) {

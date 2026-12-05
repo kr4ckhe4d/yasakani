@@ -1,3 +1,4 @@
+#include <cstdlib>
 // SPDX-License-Identifier: Apache-2.0
 // YASAKANI Qwen4-35B-A3B v5-PDL High-Occupancy Linear (Blackwell FP4 / __dp4a Q8 / BF16) + 1.3 TB/s PDL MoE9
 #include "q4_kernels.cuh"
@@ -3423,6 +3424,122 @@ void launch_q4_copy_commit_logits(const float* logits_8, float* logits_1, int V,
   k_copy_commit_logits<<<256, 256, 0, s>>>(logits_8, logits_1, V, d_n_commit);
 }
 
+
+#if defined(YSKN_HIP)
+// ---- RDNA4 M=2..8 Q8_32 GEMV: one wave per row, row read 100% coalesced (32 lanes x 2 x 16 B = 1 KiB per step) ----
+//   The T activation rows (int8) and their block scales are staged in LDS once per CTA. Lane l reads bytes [16l, 16l+16) and
+//   [512+16l, 512+16l+16) of each 1 KiB step: the two halves of block l/2 and of block 16+l/2. Halves are summed exactly with a
+//   DPP add, then even lanes scale block l/2 and odd lanes block 16+l/2, so every block is scaled exactly once.
+//   MODE 0: Y[t][row] (= or +=);  MODE 1: split-K partials y_part2[0][t][row] = sum, y_part2[1][t][row] = 0;
+//   MODE 2: LM head: optional logits_8[t][row] + per-CTA argmax (cta_val/cta_idx [t][gridDim.x], ties -> lower index).
+template <int MODE>
+__global__ void __launch_bounds__(256) k_hip_q8_mt_rows(
+    const int4* __restrict__ W, const __half* __restrict__ Ws, const int4* qx, const float* xsc,
+    float* __restrict__ Y, int N, int K, int T, bool add,
+    float* __restrict__ cta_val, int32_t* __restrict__ cta_idx) {
+  extern __shared__ int4 s_x[];  // [T][K/16] int8 activations, then [T][K/32] float scales
+  const int k16 = K >> 4, blks = K >> 5;
+  float* s_xs = reinterpret_cast<float*>(s_x + T * k16);
+  for (int i = threadIdx.x; i < T * k16; i += blockDim.x) s_x[i] = qx[i];
+  for (int i = threadIdx.x; i < T * blks; i += blockDim.x) s_xs[i] = xsc[i];
+  __syncthreads();
+
+  const int lane = threadIdx.x & 31, wv = threadIdx.x >> 5, nwv = blockDim.x >> 5;
+  const int bl = (lane & 1) ? (16 + (lane >> 1)) : (lane >> 1);  // block (within the 32-block step) this lane scales
+  float best_v = -1e30f; int32_t best_i = 0x7fffffff;              // MODE 2: lane t tracks token t
+
+  for (int row = blockIdx.x * nwv + wv; row < N; row += gridDim.x * nwv) {
+    const int4* wr = W + size_t(row) * k16;
+    const __half* sr = Ws + size_t(row) * blks;
+    float acc[8];
+    #pragma unroll
+    for (int n = 0; n < 8; ++n) acc[n] = 0.0f;
+    for (int c = 0; c < blks; c += 32) {
+      const int4 wa = q4_ldl2pf_i4(wr + 2 * c + lane);
+      const int4 wb = q4_ldl2pf_i4(wr + 2 * c + 32 + lane);
+      const float ws = __half2float(sr[c + bl]);
+      #pragma unroll
+      for (int n = 0; n < 8; ++n) {
+        if (n < T) {
+          const int4 xa = s_x[n * k16 + 2 * c + lane];
+          const int4 xb = s_x[n * k16 + 2 * c + 32 + lane];
+          int da = yskn_hip_mma::sdot4(wa.x, xa.x, 0);
+          da = yskn_hip_mma::sdot4(wa.y, xa.y, da); da = yskn_hip_mma::sdot4(wa.z, xa.z, da); da = yskn_hip_mma::sdot4(wa.w, xa.w, da);
+          int db = yskn_hip_mma::sdot4(wb.x, xb.x, 0);
+          db = yskn_hip_mma::sdot4(wb.y, xb.y, db); db = yskn_hip_mma::sdot4(wb.z, xb.z, db); db = yskn_hip_mma::sdot4(wb.w, xb.w, db);
+          da += yskn_hip_mma::quad_xor<1>(da);
+          db += yskn_hip_mma::quad_xor<1>(db);
+          const int d = (lane & 1) ? db : da;
+          acc[n] = fmaf(static_cast<float>(d), ws * s_xs[n * blks + c + bl], acc[n]);
+        }
+      }
+    }
+    #pragma unroll
+    for (int n = 0; n < 8; ++n) {
+      if (n < T) {
+        float v = acc[n];
+        #pragma unroll
+        for (int m = 16; m >= 1; m >>= 1) v += __shfl_xor(v, m, 32);
+        if (lane == n) {
+          if constexpr (MODE == 0) {
+            const size_t i = size_t(n) * N + row;
+            Y[i] = add ? (Y[i] + v) : v;
+          } else if constexpr (MODE == 1) {
+            Y[size_t(n) * N + row] = v;
+            Y[(size_t(T) + n) * N + row] = 0.0f;
+          } else {
+            if (Y) Y[size_t(n) * N + row] = v;
+            if (v > best_v || (v == best_v && row < best_i)) { best_v = v; best_i = row; }
+          }
+        }
+      }
+    }
+  }
+  if constexpr (MODE == 2) {
+    __shared__ float s_bv[8][8];
+    __shared__ int32_t s_bi[8][8];
+    if (lane < 8) { s_bv[wv][lane] = best_v; s_bi[wv][lane] = best_i; }
+    __syncthreads();
+    if (threadIdx.x < T) {
+      float fv = s_bv[0][threadIdx.x]; int32_t fi = s_bi[0][threadIdx.x];
+      for (int w = 1; w < nwv; ++w) {
+        const float v = s_bv[w][threadIdx.x]; const int32_t i = s_bi[w][threadIdx.x];
+        if (v > fv || (v == fv && i < fi)) { fv = v; fi = i; }
+      }
+      cta_val[size_t(threadIdx.x) * gridDim.x + blockIdx.x] = fv;
+      cta_idx[size_t(threadIdx.x) * gridDim.x + blockIdx.x] = fi;
+    }
+  }
+}
+
+static int yskn_q4_hip_cu_count() {  // HIP multiProcessorCount (WGPs on RDNA4: 32 on the R9700), cached per process
+  static int n = 0;
+  if (n == 0) {
+    int dev = 0; hipDeviceProp_t p{};
+    n = (hipGetDevice(&dev) == hipSuccess && hipGetDeviceProperties(&p, dev) == hipSuccess && p.multiProcessorCount > 0)
+            ? p.multiProcessorCount : 32;
+  }
+  return n;
+}
+template <int MODE>
+static void hip_q8_mt_rows_launch(const Q4Weight& w, const int32_t* qx, const float* xsc, float* y, int T, bool add,
+                                  int grid, int block, cudaStream_t s, float* cta_val = nullptr, int32_t* cta_idx = nullptr) {
+  const size_t smem = size_t(T) * (w.cols >> 4) * 16 + size_t(T) * (w.cols >> 5) * 4;
+  k_hip_q8_mt_rows<MODE><<<grid, block, smem, s>>>(
+      static_cast<const int4*>(w.data), static_cast<const __half*>(w.scale), reinterpret_cast<const int4*>(qx), xsc,
+      y, w.rows, w.cols, T, add, cta_val, cta_idx);
+}
+static bool hip_q8_mt_enabled() {  // YSKN_HIP_Q8MT=0 falls back to the mma-emulation kernels (A/B testing)
+  static int v = -1;
+  if (v < 0) { const char* e = std::getenv("YSKN_HIP_Q8MT"); v = (e && e[0] == '0') ? 0 : 1; }
+  return v == 1;
+}
+static inline int hip_q8_mt_grid(int rows, int block) {
+  const int wpb = block / 32;
+  return std::max(1, std::min((rows + wpb - 1) / wpb, 4 * yskn_q4_hip_cu_count()));
+}
+#endif
+
 void launch_q4_linear_tc_m8(const Q4Weight& w, const float* x, const __half* x_h_opt,
                             const int32_t* qx_opt, const float* xsc_opt,
                             float* y, int T, cudaStream_t s, bool add) {
@@ -3437,6 +3554,12 @@ void launch_q4_linear_tc_m8(const Q4Weight& w, const float* x, const __half* x_h
     }
     return;
   }
+#if defined(YSKN_HIP)
+  if (hip_q8_mt_enabled() && T >= 2 && T <= 8 && w.dtype == 2 && qx_opt && xsc_opt && (w.cols & 1023) == 0 && w.cols <= 4096) {
+    hip_q8_mt_rows_launch<0>(w, qx_opt, xsc_opt, y, T, add, hip_q8_mt_grid(w.rows, 256), 256, s);
+    return;
+  }
+#endif
   if (T >= 2 && T <= 8 && w.dtype == 2 && qx_opt && xsc_opt && (w.cols & 63) == 0) {
     const int ntiles = (w.rows + 15) / 16;
     const bool pdl8 = q4_pdl_enabled(8);
@@ -3475,6 +3598,12 @@ void launch_q4_linear_tc_m8(const Q4Weight& w, const float* x, const __half* x_h
 
 void launch_q4_linear_tc_m8_q8_sk2(const Q4Weight& w, const int32_t* qx, const float* xsc,
                                    float* y_part2, int T, cudaStream_t s) {
+#if defined(YSKN_HIP)
+  if (hip_q8_mt_enabled() && T <= 8 && (w.cols & 1023) == 0 && w.cols <= 4096) {
+    hip_q8_mt_rows_launch<1>(w, qx, xsc, y_part2, T, false, hip_q8_mt_grid(w.rows, 256), 256, s);
+    return;
+  }
+#endif
   const int ntiles = (w.rows + 15) / 16;
   const dim3 grid(ntiles, 2);
   if (T <= 8 && q4_pdl_enabled(8)) {
@@ -3501,6 +3630,13 @@ void launch_q4_lm_head_tc_m8_argmax(const Q4Weight& w, const float* x, const __h
     return;
   }
   if (T >= 2 && T <= 8 && w.dtype == 2 && qx_opt && xsc_opt && (w.cols & 31) == 0) {
+#if defined(YSKN_HIP)
+    if (hip_q8_mt_enabled() && w.cols == 2048) {
+      hip_q8_mt_rows_launch<2>(w, qx_opt, xsc_opt, logits_8, T, false, kG, 128, s, cta_val_8x1024, cta_idx_8x1024);
+      k_argmax_stage2_1020<false><<<dim3(1, T), 256, 0, s>>>(cta_val_8x1024, cta_idx_8x1024, kG, out_toks_8);
+      return;
+    }
+#endif
     if (w.cols == 2048) {
       if (q4_pdl_enabled(32)) {
         q4_launch_pdl<32>(dim3(kG), dim3(128), 0, s, k_lm_head_tc_m8_q8_1020_pdl<true>,

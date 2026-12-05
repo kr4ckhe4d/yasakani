@@ -653,6 +653,9 @@ __global__ void __launch_bounds__(UW * 32, 6) k_lnord_dense_tc(
   for (int m = 0; m < MT; ++m) { pacc0[m] = 0.0f; pacc2[m] = 0.0f; }
 
   int d[4] = {0, 0, 0, 0};
+#if defined(YSKN_HIP)
+  yskn_hip_mma::KsAcc8 ks_acc; yskn_hip_mma::ks_zero(ks_acc);
+#endif
 
   auto pair_a = [&](unsigned p, unsigned q) -> unsigned {
     const unsigned W = q | (p << T_C);
@@ -738,8 +741,15 @@ __global__ void __launch_bounds__(UW * 32, 6) k_lnord_dense_tc(
         A[3] = pair_a(p21, p11 >> TS);
         q0 = p20 >> TS; q1 = p21 >> TS;
         if ((m & 1) == 0) xb = xp ? q4_ldca_u4(xp + (m >> 1)) : make_uint4(0u, 0u, 0u, 0u);
+#if defined(YSKN_HIP)
+        yskn_hip_mma::ks_mma(ks_acc, A, (m & 1) ? make_uint2(xb.z, xb.w) : make_uint2(xb.x, xb.y), mt);
+#else
         lnod_mma_s8(d, A, (m & 1) ? make_uint2(xb.z, xb.w) : make_uint2(xb.x, xb.y));
+#endif
       }
+#if defined(YSKN_HIP)
+      if (blk == 1) yskn_hip_mma::ks_take(ks_acc, d, mt);
+#endif
       if (blk == 1) {
         // In m16n8k32 C-fragment: lane (gi, tig) holds rows (gi, gi+8) for columns (2*tig, 2*tig+1)!
         const int c0 = 2 * tig;

@@ -1785,6 +1785,9 @@ __device__ __forceinline__ void lno_tile_mt8_w13_2g(
 
   pacc[0] = pacc[1] = pacc[2] = pacc[3] = 0.0f;
   int d[4] = {0, 0, 0, 0};
+#if defined(YSKN_HIP)
+  yskn_hip_mma::KsAcc8 ks_acc; yskn_hip_mma::ks_zero(ks_acc);
+#endif
 
   #pragma unroll 1
   for (int bi = 0; bi < 4; ++bi) {
@@ -1818,9 +1821,16 @@ __device__ __forceinline__ void lno_tile_mt8_w13_2g(
       if ((m & 1) == 0) xb = xp ? q4_ldca_u4(xp + (m >> 1)) : make_uint4(0u, 0u, 0u, 0u);
       unsigned A[4];
       lno_decode_a4<KB>(w, q0, q1, m, s_lut, A);
+#if defined(YSKN_HIP)
+      yskn_hip_mma::ks_mma(ks_acc, A, (m & 1) ? make_uint2(xb.z, xb.w) : make_uint2(xb.x, xb.y), ng);
+#else
       lno_mma_s8(d, A, (m & 1) ? make_uint2(xb.z, xb.w) : make_uint2(xb.x, xb.y));
+#endif
     }
 
+#if defined(YSKN_HIP)
+    if (blk == 1) yskn_hip_mma::ks_take(ks_acc, d, ng);
+#endif
     if (blk == 1) {
       const int p0 = 2 * tig;
       const int p1 = p0 + 1;
@@ -2067,6 +2077,9 @@ __device__ __forceinline__ void lno_tile_mt8_w2_1g(
   const int src  = (lane & ~3) | ((tig + 3) & 3);
 
   int d[4] = {0, 0, 0, 0};
+#if defined(YSKN_HIP)
+  yskn_hip_mma::KsAcc8 ks_acc; yskn_hip_mma::ks_zero(ks_acc);
+#endif
 
   #pragma unroll
   for (int bi = 0; bi < 2; ++bi) {
@@ -2096,10 +2109,17 @@ __device__ __forceinline__ void lno_tile_mt8_w2_1g(
       if ((m & 1) == 0) xb = xp ? q4_ldca_u4(xp + (m >> 1)) : make_uint4(0u, 0u, 0u, 0u);
       unsigned A[4];
       lno_decode_a4<KB>(w, q0, q1, m, s_lut, A);
+#if defined(YSKN_HIP)
+      yskn_hip_mma::ks_mma(ks_acc, A, (m & 1) ? make_uint2(xb.z, xb.w) : make_uint2(xb.x, xb.y), ng);
+#else
       lno_mma_s8(d, A, (m & 1) ? make_uint2(xb.z, xb.w) : make_uint2(xb.x, xb.y));
+#endif
     }
   }
 
+#if defined(YSKN_HIP)
+  yskn_hip_mma::ks_take(ks_acc, d, ng);
+#endif
   const int p0 = 2 * tig;
   const int p1 = p0 + 1;
   pacc[0] = pacc[1] = pacc[2] = pacc[3] = 0.0f;

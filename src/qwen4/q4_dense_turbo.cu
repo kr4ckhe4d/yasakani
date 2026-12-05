@@ -1430,6 +1430,9 @@ k_dt_gemv_lnord(
         unsigned q0 = tig ? (nbv & TM) : 0u;
         unsigned q1 = tig ? (nbv >> T_C) : 0u;
 
+#if defined(YSKN_HIP)
+        yskn_hip_mma::KsAcc8 ks_acc; yskn_hip_mma::ks_zero(ks_acc);
+#endif
         #pragma unroll
         for (int m = 0; m < 8; ++m) {
           const unsigned f0  = dt_lno_field<K_BITS>(w, m);
@@ -1444,8 +1447,15 @@ k_dt_gemv_lnord(
           q0 = p20 >> TS; q1 = p21 >> TS;
 
           if ((m & 1) == 0) xb = xp ? dt_ldca_u4(xp + (m >> 1)) : make_uint4(0u, 0u, 0u, 0u);
+#if defined(YSKN_HIP)
+          yskn_hip_mma::ks_mma(ks_acc, A, (m & 1) ? make_uint2(xb.z, xb.w) : make_uint2(xb.x, xb.y), (IsMT ? T : 1));
+#else
           dt_lno_mma_s8(d, A, (m & 1) ? make_uint2(xb.z, xb.w) : make_uint2(xb.x, xb.y));
+#endif
         }
+#if defined(YSKN_HIP)
+        yskn_hip_mma::ks_take_add(ks_acc, d, (IsMT ? T : 1));
+#endif
       }
 
       if constexpr (!IsMT) {
@@ -1574,6 +1584,9 @@ k_dt_gemv_lnord_g4_1t(
     unsigned q0 = tig ? (nbv & TM) : 0u;
     unsigned q1 = tig ? (nbv >> T_C) : 0u;
 
+#if defined(YSKN_HIP)
+    yskn_hip_mma::KsAcc8 ks_acc; yskn_hip_mma::ks_zero(ks_acc);
+#endif
     #pragma unroll
     for (int m = 0; m < 8; ++m) {
       const unsigned f0  = dt_lno_field<K_BITS>(w, m);
@@ -1588,8 +1601,15 @@ k_dt_gemv_lnord_g4_1t(
       q0 = p20 >> TS; q1 = p21 >> TS;
 
       if ((m & 1) == 0) xb = xp ? dt_ldca_u4(xp + (m >> 1)) : make_uint4(0u, 0u, 0u, 0u);
+#if defined(YSKN_HIP)
+      yskn_hip_mma::ks_mma(ks_acc, A, (m & 1) ? make_uint2(xb.z, xb.w) : make_uint2(xb.x, xb.y), (IsMT ? T : 1));
+#else
       dt_lno_mma_s8(d, A, (m & 1) ? make_uint2(xb.z, xb.w) : make_uint2(xb.x, xb.y));
+#endif
     }
+#if defined(YSKN_HIP)
+    yskn_hip_mma::ks_take_add(ks_acc, d, (IsMT ? T : 1));
+#endif
   }
 
   if constexpr (!IsMT) {
@@ -1704,6 +1724,9 @@ k_dt_gemv_lnord_sk2_direct(
     unsigned q0 = tig ? (nbv & TM) : 0u;
     unsigned q1 = tig ? (nbv >> T_C) : 0u;
 
+#if defined(YSKN_HIP)
+    yskn_hip_mma::KsAcc8 ks_acc; yskn_hip_mma::ks_zero(ks_acc);
+#endif
     #pragma unroll
     for (int m = 0; m < 8; ++m) {
       const unsigned f0  = dt_lno_field<K_BITS>(w, m);
@@ -1718,8 +1741,15 @@ k_dt_gemv_lnord_sk2_direct(
       q0 = p20 >> TS; q1 = p21 >> TS;
 
       if ((m & 1) == 0) xb = xp ? dt_ldca_u4(xp + (m >> 1)) : make_uint4(0u, 0u, 0u, 0u);
+#if defined(YSKN_HIP)
+      yskn_hip_mma::ks_mma(ks_acc, A, (m & 1) ? make_uint2(xb.z, xb.w) : make_uint2(xb.x, xb.y), (IsMT ? T : 1));
+#else
       dt_lno_mma_s8(d, A, (m & 1) ? make_uint2(xb.z, xb.w) : make_uint2(xb.x, xb.y));
+#endif
     }
+#if defined(YSKN_HIP)
+    yskn_hip_mma::ks_take_add(ks_acc, d, (IsMT ? T : 1));
+#endif
   }
 
   // 0-ULP BIT-EXACT sequential reduction matching v0.6.4 k_dt_gemv_lnord<KB, 8>:
@@ -1878,6 +1908,9 @@ k_dt_gemv_lnord_sk2(
     unsigned q0 = tig ? (nbv & TM) : 0u;
     unsigned q1 = tig ? (nbv >> T_C) : 0u;
 
+#if defined(YSKN_HIP)
+    yskn_hip_mma::KsAcc8 ks_acc; yskn_hip_mma::ks_zero(ks_acc);
+#endif
     #pragma unroll
     for (int m = 0; m < 8; ++m) {
       const unsigned f0  = dt_lno_field<K_BITS>(w, m);
@@ -1892,8 +1925,15 @@ k_dt_gemv_lnord_sk2(
       q0 = p20 >> TS; q1 = p21 >> TS;
 
       if ((m & 1) == 0) xb = xp ? dt_ldca_u4(xp + (m >> 1)) : make_uint4(0u, 0u, 0u, 0u);
+#if defined(YSKN_HIP)
+      yskn_hip_mma::ks_mma(ks_acc, A, (m & 1) ? make_uint2(xb.z, xb.w) : make_uint2(xb.x, xb.y), (IsMT ? T : 1));
+#else
       dt_lno_mma_s8(d, A, (m & 1) ? make_uint2(xb.z, xb.w) : make_uint2(xb.x, xb.y));
+#endif
     }
+#if defined(YSKN_HIP)
+    yskn_hip_mma::ks_take_add(ks_acc, d, (IsMT ? T : 1));
+#endif
   }
 
   float* dst_base = Y_part2 + static_cast<size_t>(ks) * T * N;
@@ -2026,6 +2066,9 @@ k_dt_gemv_lnord_tp(
       unsigned q0 = tig ? (nbv & TM) : 0u;
       unsigned q1 = tig ? (nbv >> T_C) : 0u;
 
+#if defined(YSKN_HIP)
+      yskn_hip_mma::KsAcc8 ks_acc; yskn_hip_mma::ks_zero(ks_acc);
+#endif
       #pragma unroll
       for (int m = 0; m < 8; ++m) {
         const unsigned f0  = dt_lno_field<K_BITS>(w, m);
@@ -2040,8 +2083,15 @@ k_dt_gemv_lnord_tp(
         q0 = p20 >> TS; q1 = p21 >> TS;
 
         if ((m & 1) == 0) xb = xp ? dt_ldca_u4(xp + (m >> 1)) : make_uint4(0u, 0u, 0u, 0u);
+#if defined(YSKN_HIP)
+        yskn_hip_mma::ks_mma(ks_acc, A, (m & 1) ? make_uint2(xb.z, xb.w) : make_uint2(xb.x, xb.y), (IsMT ? T : 1));
+#else
         dt_lno_mma_s8(d, A, (m & 1) ? make_uint2(xb.z, xb.w) : make_uint2(xb.x, xb.y));
+#endif
       }
+#if defined(YSKN_HIP)
+      yskn_hip_mma::ks_take_add(ks_acc, d, (IsMT ? T : 1));
+#endif
 
       if (blk == 1) {
         if constexpr (!IsMT) {
@@ -4683,6 +4733,9 @@ k_dt_lm_head_lnord_k8_1020(
       unsigned q0 = tig ? (nbv & TM) : 0u;
       unsigned q1 = tig ? (nbv >> T_C) : 0u;
 
+#if defined(YSKN_HIP)
+      yskn_hip_mma::KsAcc8 ks_acc; yskn_hip_mma::ks_zero(ks_acc);
+#endif
       #pragma unroll
       for (int m = 0; m < 8; ++m) {
         const unsigned f0  = dt_lno_field<K_BITS>(w, m);
@@ -4697,8 +4750,15 @@ k_dt_lm_head_lnord_k8_1020(
         q0 = p20 >> TS; q1 = p21 >> TS;
 
         if ((m & 1) == 0) xb = xp ? xp[m >> 1] : make_uint4(0u, 0u, 0u, 0u);
+#if defined(YSKN_HIP)
+        yskn_hip_mma::ks_mma(ks_acc, A, (m & 1) ? make_uint2(xb.z, xb.w) : make_uint2(xb.x, xb.y), 1);
+#else
         dt_lno_mma_s8(d, A, (m & 1) ? make_uint2(xb.z, xb.w) : make_uint2(xb.x, xb.y));
+#endif
       }
+#if defined(YSKN_HIP)
+      yskn_hip_mma::ks_take_add(ks_acc, d, 1);
+#endif
 
       if (blk == 1) {
         if (tig == 0) {
@@ -4839,6 +4899,9 @@ k_dt_lm_head_lnord_k8_m8_1020(
       unsigned q0 = tig ? (nbv & TM) : 0u;
       unsigned q1 = tig ? (nbv >> T_C) : 0u;
 
+#if defined(YSKN_HIP)
+      yskn_hip_mma::KsAcc8 ks_acc; yskn_hip_mma::ks_zero(ks_acc);
+#endif
       #pragma unroll
       for (int m = 0; m < 8; ++m) {
         const unsigned f0  = dt_lno_field<K_BITS>(w, m);
@@ -4853,8 +4916,15 @@ k_dt_lm_head_lnord_k8_m8_1020(
         q0 = p20 >> TS; q1 = p21 >> TS;
 
         if ((m & 1) == 0) xb = xp ? dt_ldca_u4(xp + (m >> 1)) : make_uint4(0u, 0u, 0u, 0u);
+#if defined(YSKN_HIP)
+        yskn_hip_mma::ks_mma(ks_acc, A, (m & 1) ? make_uint2(xb.z, xb.w) : make_uint2(xb.x, xb.y), T);
+#else
         dt_lno_mma_s8(d, A, (m & 1) ? make_uint2(xb.z, xb.w) : make_uint2(xb.x, xb.y));
+#endif
       }
+#if defined(YSKN_HIP)
+      yskn_hip_mma::ks_take_add(ks_acc, d, T);
+#endif
 
       if (blk == 1) {
         const float a0 = s_al[c0][g];
@@ -5365,7 +5435,13 @@ cudaError_t q4_dense_gemv_lnord_ext(
     return (w.K_bits == 6) ? run_tp(std::integral_constant<int, 6>{}) : run_tp(std::integral_constant<int, 8>{});
   }
   // High-occupancy 1-tile/CTA G=4 kernel (gdn.qkvz 768 CTAs, qsa.qkv 576 CTAs -> 1.00 wave on 170 SMs, REG ~78!)
+#if defined(YSKN_HIP)
+  // RDNA4: dt_sm_count() counts WGPs (32 on the R9700), so the 5090-tuned "sms * 6" bound would route gdn.qkvz / qsa.qkv to the
+  // 96-CTA generic kernel (3 waves per SIMD, latency-bound). One tile per CTA keeps ~24 waves per WGP in flight instead.
+  if (G == 4) {
+#else
   if (G == 4 && ntiles <= sms * 6) {
+#endif
     auto run_g4 = [&](auto k_tag) -> cudaError_t {
       constexpr int KB = decltype(k_tag)::value;
       if (T == 1) {
