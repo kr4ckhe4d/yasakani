@@ -681,8 +681,12 @@ __global__ void __launch_bounds__(UW * 32, 6) k_lnord_dense_tc(
     unsigned q1 = tig ? (nbv >> T_C) : 0u;
 
     if constexpr (MT == 1) {
+#if defined(YSKN_HIP)
+      const uint4* xp = reinterpret_cast<const uint4*>(qx + size_t(t0) * Kc + size_t(g) * 512 + blk * 256 + 64 * tig);
+#else
       const uint4* xp = (gi == 0) ? reinterpret_cast<const uint4*>(
           qx + size_t(t0) * Kc + size_t(g) * 512 + blk * 256 + 64 * tig) : nullptr;
+#endif
       uint4 xb = make_uint4(0u, 0u, 0u, 0u);
       #pragma unroll
       for (int m = 0; m < 8; ++m) {
@@ -697,8 +701,15 @@ __global__ void __launch_bounds__(UW * 32, 6) k_lnord_dense_tc(
         A[3] = pair_a(p21, p11 >> TS);
         q0 = p20 >> TS; q1 = p21 >> TS;
         if ((m & 1) == 0) xb = xp ? q4_ldca_u4(xp + (m >> 1)) : make_uint4(0u, 0u, 0u, 0u);
+#if defined(YSKN_HIP)
+        yskn_hip_mma::n1_s8(d, A, (m & 1) ? make_uint2(xb.z, xb.w) : make_uint2(xb.x, xb.y));
+#else
         lnod_mma_s8(d, A, (m & 1) ? make_uint2(xb.z, xb.w) : make_uint2(xb.x, xb.y));
+#endif
       }
+#if defined(YSKN_HIP)
+      yskn_hip_mma::n1_reduce(d);
+#endif
       if (blk == 1) {
         if (tig == 0) {
           const float a0 = q4_ldca_f32(alpha + size_t(t0) * G + g);

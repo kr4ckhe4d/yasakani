@@ -2566,8 +2566,12 @@ k_dt_out_hc_lnord_m1(
         #pragma unroll
         for (int u = 0; u < NU; ++u) nx[u] = dt_ldl2pf_u4(sp1 + 32 * u);
       }
+#if defined(YSKN_HIP)
+      const uint4* xp = reinterpret_cast<const uint4*>(qx + static_cast<size_t>(g) * 512 + blk * 256 + 64 * tig);
+#else
       const uint4* xp = (gi == 0) ? reinterpret_cast<const uint4*>(
           qx + static_cast<size_t>(g) * 512 + blk * 256 + 64 * tig) : nullptr;
+#endif
       uint4 xb = make_uint4(0u, 0u, 0u, 0u);
       const unsigned carry_e = (w[K_BITS - 1] >> (32 - T_C)) | ((w[2 * K_BITS - 1] >> (32 - T_C)) << T_C);
       const unsigned nbv = __shfl_sync(0xffffffffu, carry_e, src);
@@ -2587,9 +2591,16 @@ k_dt_out_hc_lnord_m1(
         A[3] = pair_a(p21, p11 >> TS);
         q0 = p20 >> TS; q1 = p21 >> TS;
         if ((m & 1) == 0) xb = xp ? dt_ldca_u4(xp + (m >> 1)) : make_uint4(0u, 0u, 0u, 0u);
+#if defined(YSKN_HIP)
+        yskn_hip_mma::n1_s8(d, A, (m & 1) ? make_uint2(xb.z, xb.w) : make_uint2(xb.x, xb.y));
+#else
         dt_lno_mma_s8(d, A, (m & 1) ? make_uint2(xb.z, xb.w) : make_uint2(xb.x, xb.y));
+#endif
       }
     }
+#if defined(YSKN_HIP)
+    yskn_hip_mma::n1_reduce(d);
+#endif
     if (tig == 0) {
       const float a0 = dt_ldca_f32(alpha + g);
       pacc0 = __fadd_rn(pacc0, __fmul_rn(a0, static_cast<float>(d[0])));

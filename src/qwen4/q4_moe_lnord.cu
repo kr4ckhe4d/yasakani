@@ -202,6 +202,22 @@ __device__ __forceinline__ void lno_mma_s8(int* d, const unsigned* a, uint2 b) {
 #endif
 }
 
+#if defined(YSKN_HIP)
+// HIP port, M=1 decode: B has one live column (token 0). Every lane holds the activation slice of its own k range (tig), so the
+// product needs no cross-lane traffic: d[0] (row gi) and d[2] (row gi+8) collect per-lane partial sums, summed over the 4 lanes of a
+// group by lno_n1_reduce() just before they are read. d[1]/d[3] (other columns) are not computed.
+__device__ __forceinline__ void lno_mma_s8_n1(int* d, const unsigned* a, uint2 b) {
+  d[0] = yskn_hip_mma::sdot4(static_cast<int>(a[0]), static_cast<int>(b.x), d[0]);
+  d[0] = yskn_hip_mma::sdot4(static_cast<int>(a[2]), static_cast<int>(b.y), d[0]);
+  d[2] = yskn_hip_mma::sdot4(static_cast<int>(a[1]), static_cast<int>(b.x), d[2]);
+  d[2] = yskn_hip_mma::sdot4(static_cast<int>(a[3]), static_cast<int>(b.y), d[2]);
+}
+__device__ __forceinline__ void lno_n1_reduce(int* d) {
+  d[0] += __shfl_xor_sync(0xffffffffu, d[0], 1); d[0] += __shfl_xor_sync(0xffffffffu, d[0], 2);
+  d[2] += __shfl_xor_sync(0xffffffffu, d[2], 1); d[2] += __shfl_xor_sync(0xffffffffu, d[2], 2);
+}
+#endif
+
 // ============================================================================
 // Packer: row-major trellis code stream [E, N, Kc/256, 4*K] -> LNORD `lno`
 // Exact same mapping as `repack.cu` + `lnord.cu::lnord_build_kernel`!
@@ -498,8 +514,12 @@ k_q4_moe_lnord_m1(
       for (int u = 0; u < NU; ++u) nx[u] = lno_ldcs_u4(sp_nxt + 32 * u);
     }
 
+#if defined(YSKN_HIP)
+    const uint4* xp = reinterpret_cast<const uint4*>(qx_row + static_cast<size_t>(g) * 512 + blk * 256 + 64 * tig);
+#else
     const uint4* xp = (gi == 0) ? reinterpret_cast<const uint4*>(
         qx_row + static_cast<size_t>(g) * 512 + blk * 256 + 64 * tig) : nullptr;
+#endif
     uint4 xb = make_uint4(0u, 0u, 0u, 0u);
 
     const unsigned carry_e = (w[K - 1] >> (32 - T_C)) | ((w[2 * K - 1] >> (32 - T_C)) << T_C);
@@ -512,9 +532,16 @@ k_q4_moe_lnord_m1(
       unsigned A[4];
       lno_decode_a4<K>(w, q0, q1, m, s_lut, A);
       if ((m & 1) == 0) xb = xp ? q4_ldca_u4(xp + (m >> 1)) : make_uint4(0u, 0u, 0u, 0u);
+#if defined(YSKN_HIP)
+      lno_mma_s8_n1(d, A, (m & 1) ? make_uint2(xb.z, xb.w) : make_uint2(xb.x, xb.y));
+#else
       lno_mma_s8(d, A, (m & 1) ? make_uint2(xb.z, xb.w) : make_uint2(xb.x, xb.y));
+#endif
     }
 
+#if defined(YSKN_HIP)
+    if (blk == 1) lno_n1_reduce(d);
+#endif
     if (blk == 1) {
       if (tig == 0) {
         const float a0 = q4_ldca_f32(al_row + g);
@@ -1292,8 +1319,12 @@ __device__ __forceinline__ void lno_tile_m1_body(
       for (int u = 0; u < NU; ++u) nx[u] = lno_ld_u4<EvictFirst>(sp_nxt + 32 * u);
     }
 
+#if defined(YSKN_HIP)
+    const uint4* xp = reinterpret_cast<const uint4*>(qx_row + static_cast<size_t>(g) * 512 + blk * 256 + 64 * tig);
+#else
     const uint4* xp = (gi == 0) ? reinterpret_cast<const uint4*>(
         qx_row + static_cast<size_t>(g) * 512 + blk * 256 + 64 * tig) : nullptr;
+#endif
     uint4 xb = make_uint4(0u, 0u, 0u, 0u);
 
     const unsigned carry_e = (w[KB - 1] >> (32 - T_C)) | ((w[2 * KB - 1] >> (32 - T_C)) << T_C);
@@ -1306,9 +1337,16 @@ __device__ __forceinline__ void lno_tile_m1_body(
       if ((m & 1) == 0) xb = xp ? q4_ldca_u4(xp + (m >> 1)) : make_uint4(0u, 0u, 0u, 0u);
       unsigned A[4];
       lno_decode_a4<KB>(w, q0, q1, m, s_lut, A);
+#if defined(YSKN_HIP)
+      yskn_hip_mma::n1_s8(d, A, (m & 1) ? make_uint2(xb.z, xb.w) : make_uint2(xb.x, xb.y));
+#else
       lno_mma_s8(d, A, (m & 1) ? make_uint2(xb.z, xb.w) : make_uint2(xb.x, xb.y));
+#endif
     }
 
+#if defined(YSKN_HIP)
+    if (blk == 1) yskn_hip_mma::n1_reduce(d);
+#endif
     if (blk == 1) {
       if (tig == 0) {
         const float a0 = q4_ldca_f32(al_row + g);

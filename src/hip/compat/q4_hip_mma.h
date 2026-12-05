@@ -95,4 +95,17 @@ __device__ __forceinline__ void m16n8k8_tf32(float& d0, float& d1, float& d2, fl
   d0 += s0; d1 += s1; d2 += s2; d3 += s3;
 }
 
+// M=1 (one live B column) form of m16n8k32_s8 for LNORD GEMV loops: each lane multiplies its own k slice (b = column 0 of
+// its tig) into d[0] (row g) and d[2] (row g+8); n1_reduce sums the 4 lanes of a group before d is read.
+__device__ __forceinline__ void n1_s8(int* d, const unsigned* a, uint2 b) {
+  d[0] = sdot4(static_cast<int>(a[0]), static_cast<int>(b.x), d[0]);
+  d[0] = sdot4(static_cast<int>(a[2]), static_cast<int>(b.y), d[0]);
+  d[2] = sdot4(static_cast<int>(a[1]), static_cast<int>(b.x), d[2]);
+  d[2] = sdot4(static_cast<int>(a[3]), static_cast<int>(b.y), d[2]);
+}
+__device__ __forceinline__ void n1_reduce(int* d) {
+  d[0] += __shfl_xor(d[0], 1, 32); d[0] += __shfl_xor(d[0], 2, 32);
+  d[2] += __shfl_xor(d[2], 1, 32); d[2] += __shfl_xor(d[2], 2, 32);
+}
+
 }  // namespace yskn_hip_mma

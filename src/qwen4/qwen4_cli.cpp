@@ -1,3 +1,4 @@
+#include <cstdlib>
 // SPDX-License-Identifier: Apache-2.0
 // YASAKANI Qwen4-35B-A3B Standalone CLI: Parity Verification & Speed Benchmark
 #include "engine_qwen4.hpp"
@@ -53,7 +54,9 @@ int main(int argc, char** argv) {
 
   try {
     auto t0 = std::chrono::steady_clock::now();
-    EngineQwen4 eng(model_path, ple_path, max_ctx, use_rotg4, dflash2_path);
+    const char* ple_mmap_env = std::getenv("YSKN_Q4_PLE_MMAP");
+    const int ple_mode_req = (ple_mmap_env && ple_mmap_env[0] == '1') ? 3 : 0;  // 3 = NVMe mmap (no 10 GB pinned allocation)
+    EngineQwen4 eng(model_path, ple_path, max_ctx, use_rotg4, dflash2_path, ple_mode_req);
     double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::printf("Loaded in %.2fs.\n", load_s);
 
